@@ -23,4 +23,12 @@ rxBytes: number,
 /**
  * Total transmitted bytes in the queried range.
  */
-txBytes: number, };
+txBytes: number, 
+/**
+ * UTC Unix timestamp in seconds when the app was first recorded.
+ */
+firstSeen: number | null, 
+/**
+ * UTC Unix timestamp in seconds when the app was last recorded.
+ */
+lastSeen: number | null, };

@@ -202,6 +202,20 @@ pub async fn get_top_apps(
     .await
 }
 
+/// Returns total persisted per-app bytes across all applications within `[from_ms, to_ms]`.
+#[tauri::command]
+pub async fn get_apps_range_total(
+    from_ms: i64,
+    to_ms: i64,
+    sampler: State<'_, SamplerHandle>,
+    storage: State<'_, StorageState>,
+) -> Result<TotalUsage, String> {
+    run_storage_query(sampler, storage, move |db| {
+        db.apps_range_total(from_ms, to_ms)
+    })
+    .await
+}
+
 /// Returns persisted usage for `app_id` grouped by local calendar day (`YYYY-MM-DD`).
 #[tauri::command]
 pub async fn get_app_usage_by_day(

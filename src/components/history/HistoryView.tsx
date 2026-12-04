@@ -1,14 +1,17 @@
 import { useEffect } from "react";
 import { AlertCircle, BarChart3, RefreshCw } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
+import { AppDetail } from "@/components/history/AppDetail";
 import { ExportButton } from "@/components/history/ExportButton";
 import { InterfaceBreakdown } from "@/components/history/InterfaceBreakdown";
+import { TopAppsList } from "@/components/history/TopAppsList";
 import { UsageChart } from "@/components/history/UsageChart";
 import { UsageSummary } from "@/components/history/UsageSummary";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
-import { useHistoryStore } from "@/store/historyStore";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { useHistoryStore, type HistorySubTab } from "@/store/historyStore";
 
 const TODAY_REFRESH_INTERVAL_MS = 30_000;
 
@@ -56,34 +59,58 @@ interface HistoryViewProps {
 
 /** Persistent network usage history view with summary cards, bar chart, breakdown, and export. */
 export function HistoryView({ isActive }: HistoryViewProps) {
-  const { loading, error, hasLoaded, totalUsage, interfaceBreakdown, refresh } =
-    useHistoryStore(
-      useShallow((state) => ({
-        loading: state.loading,
-        error: state.error,
-        hasLoaded: state.hasLoaded,
-        totalUsage: state.totalUsage,
-        interfaceBreakdown: state.interfaceBreakdown,
-        refresh: state.refresh,
-      })),
-    );
+  const {
+    activeSubTab,
+    loading,
+    error,
+    hasLoaded,
+    totalUsage,
+    interfaceBreakdown,
+    setActiveSubTab,
+    refresh,
+    refreshApps,
+  } = useHistoryStore(
+    useShallow((state) => ({
+      activeSubTab: state.activeSubTab,
+      loading: state.loading,
+      error: state.error,
+      hasLoaded: state.hasLoaded,
+      totalUsage: state.totalUsage,
+      interfaceBreakdown: state.interfaceBreakdown,
+      setActiveSubTab: state.setActiveSubTab,
+      refresh: state.refresh,
+      refreshApps: state.refreshApps,
+    })),
+  );
 
   useEffect(() => {
     if (!isActive) {
       return;
     }
 
-    void refresh();
+    if (activeSubTab === "apps") {
+      void refreshApps();
+    } else {
+      void refresh();
+    }
 
     const intervalId = window.setInterval(() => {
       if (document.visibilityState === "visible") {
-        void refresh({ background: true });
+        if (activeSubTab === "apps") {
+          void refreshApps({ background: true });
+        } else {
+          void refresh({ background: true });
+        }
       }
     }, TODAY_REFRESH_INTERVAL_MS);
 
     const handleVisibilityChange = () => {
       if (document.visibilityState === "visible") {
-        void refresh({ background: true });
+        if (activeSubTab === "apps") {
+          void refreshApps({ background: true });
+        } else {
+          void refresh({ background: true });
+        }
       }
     };
     document.addEventListener("visibilitychange", handleVisibilityChange);
@@ -92,7 +119,7 @@ export function HistoryView({ isActive }: HistoryViewProps) {
       window.clearInterval(intervalId);
       document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
-  }, [isActive, refresh]);
+  }, [activeSubTab, isActive, refresh, refreshApps]);
 
   const isEmpty =
     hasLoaded &&
@@ -101,17 +128,33 @@ export function HistoryView({ isActive }: HistoryViewProps) {
     interfaceBreakdown.length === 0;
 
   return (
-    <div className="space-y-4">
+    <Tabs
+      value={activeSubTab}
+      onValueChange={(value) => {
+        if (value === "interfaces" || value === "apps") {
+          setActiveSubTab(value as HistorySubTab);
+        }
+      }}
+      className="space-y-4"
+    >
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <p className="text-sm text-muted-foreground">
-          Persisted bandwidth usage across reboots
-        </p>
+        <div className="flex flex-wrap items-center gap-3">
+          <TabsList aria-label="History view breakdown">
+            <TabsTrigger value="interfaces">Interfaces</TabsTrigger>
+            <TabsTrigger value="apps">Apps</TabsTrigger>
+          </TabsList>
+          <p className="text-sm text-muted-foreground">
+            Persisted bandwidth usage across reboots
+          </p>
+        </div>
         <div className="flex items-center gap-2">
           <Button
             type="button"
             variant="ghost"
             size="sm"
-            onClick={() => void refresh()}
+            onClick={() =>
+              void (activeSubTab === "apps" ? refreshApps() : refresh())
+            }
             aria-label="Refresh usage history"
           >
             <RefreshCw aria-hidden="true" className="size-3.5" />
@@ -121,68 +164,75 @@ export function HistoryView({ isActive }: HistoryViewProps) {
         </div>
       </div>
 
-      {loading && !hasLoaded ? (
-        <HistorySkeleton />
-      ) : error && !hasLoaded ? (
-        <Card role="alert">
-          <CardHeader>
-            <CardTitle className="flex items-center gap-2 text-base text-destructive">
-              <AlertCircle aria-hidden="true" className="size-4" />
-              Failed to load usage history
-            </CardTitle>
-          </CardHeader>
-          <CardContent className="flex flex-wrap items-center justify-between gap-4">
-            <p className="text-sm text-muted-foreground">{error}</p>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={() => void refresh()}
-            >
-              Retry
-            </Button>
-          </CardContent>
-        </Card>
-      ) : isEmpty ? (
-        <Card>
-          <CardHeader>
-            <CardTitle className="flex items-center gap-2 text-base">
-              <BarChart3
-                aria-hidden="true"
-                className="size-4 text-muted-foreground"
-              />
-              No usage data yet
-            </CardTitle>
-          </CardHeader>
-          <CardContent>
-            <p className="text-sm text-muted-foreground">
-              No usage recorded yet. Keep Fluxus running to start collecting
-              data.
-            </p>
-          </CardContent>
-        </Card>
-      ) : (
-        <>
-          {error && (
-            <Card role="alert">
-              <CardContent className="flex flex-wrap items-center justify-between gap-3 py-3">
-                <p className="text-xs text-destructive">{error}</p>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  onClick={() => void refresh()}
-                >
-                  Retry
-                </Button>
-              </CardContent>
-            </Card>
-          )}
-          <UsageSummary />
-          <UsageChart />
-          <InterfaceBreakdown />
-        </>
-      )}
-    </div>
+      <TabsContent value="interfaces" className="space-y-4">
+        {loading && !hasLoaded ? (
+          <HistorySkeleton />
+        ) : error && !hasLoaded ? (
+          <Card role="alert">
+            <CardHeader>
+              <CardTitle className="flex items-center gap-2 text-base text-destructive">
+                <AlertCircle aria-hidden="true" className="size-4" />
+                Failed to load usage history
+              </CardTitle>
+            </CardHeader>
+            <CardContent className="flex flex-wrap items-center justify-between gap-4">
+              <p className="text-sm text-muted-foreground">{error}</p>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => void refresh()}
+              >
+                Retry
+              </Button>
+            </CardContent>
+          </Card>
+        ) : isEmpty ? (
+          <Card>
+            <CardHeader>
+              <CardTitle className="flex items-center gap-2 text-base">
+                <BarChart3
+                  aria-hidden="true"
+                  className="size-4 text-muted-foreground"
+                />
+                No usage data yet
+              </CardTitle>
+            </CardHeader>
+            <CardContent>
+              <p className="text-sm text-muted-foreground">
+                No usage recorded yet. Keep Fluxus running to start collecting
+                data.
+              </p>
+            </CardContent>
+          </Card>
+        ) : (
+          <>
+            {error && (
+              <Card role="alert">
+                <CardContent className="flex flex-wrap items-center justify-between gap-3 py-3">
+                  <p className="text-xs text-destructive">{error}</p>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => void refresh()}
+                  >
+                    Retry
+                  </Button>
+                </CardContent>
+              </Card>
+            )}
+            <UsageSummary />
+            <UsageChart />
+            <InterfaceBreakdown />
+          </>
+        )}
+      </TabsContent>
+
+      <TabsContent value="apps" className="space-y-4">
+        <TopAppsList />
+        <AppDetail />
+      </TabsContent>
+    </Tabs>
   );
 }

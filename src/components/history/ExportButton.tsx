@@ -10,8 +10,9 @@ import {
 import { defaultExportFilename } from "@/lib/history";
 import { saveExportDialog, writeExportFile } from "@/lib/tauri";
 import type { ExportFormat } from "@/types/generated/ExportFormat";
+import type { ExportScope } from "@/types/generated/ExportScope";
 
-/** Dropdown action to export persisted usage history as CSV or JSON. */
+/** Dropdown action to export persisted interface or per-app usage history as CSV or JSON. */
 export function ExportButton() {
   const [exporting, setExporting] = useState(false);
   const [feedback, setFeedback] = useState<{
@@ -19,22 +20,25 @@ export function ExportButton() {
     message: string;
   } | null>(null);
 
-  async function handleExport(format: ExportFormat) {
+  async function handleExport(
+    format: ExportFormat,
+    scope: ExportScope = "interfaces",
+  ) {
     setExporting(true);
     setFeedback(null);
 
     try {
       const path = await saveExportDialog(
         format,
-        defaultExportFilename(format),
+        defaultExportFilename(format, new Date(), scope),
       );
       if (!path) {
         return;
       }
-      await writeExportFile(path, format);
+      await writeExportFile(path, format, scope);
       setFeedback({
         kind: "success",
-        message: `Exported ${format.toUpperCase()}`,
+        message: `Exported ${scope === "apps" ? "per-app " : ""}${format.toUpperCase()}`,
       });
     } catch (err: unknown) {
       setFeedback({
@@ -75,11 +79,21 @@ export function ExportButton() {
           </Button>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end">
-          <DropdownMenuItem onSelect={() => void handleExport("csv")}>
+          <DropdownMenuItem
+            onSelect={() => void handleExport("csv", "interfaces")}
+          >
             Export CSV
           </DropdownMenuItem>
-          <DropdownMenuItem onSelect={() => void handleExport("json")}>
+          <DropdownMenuItem
+            onSelect={() => void handleExport("json", "interfaces")}
+          >
             Export JSON
+          </DropdownMenuItem>
+          <DropdownMenuItem onSelect={() => void handleExport("csv", "apps")}>
+            Per-app usage (CSV)
+          </DropdownMenuItem>
+          <DropdownMenuItem onSelect={() => void handleExport("json", "apps")}>
+            Per-app usage (JSON)
           </DropdownMenuItem>
         </DropdownMenuContent>
       </DropdownMenu>

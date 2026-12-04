@@ -2,9 +2,11 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { save } from "@tauri-apps/plugin-dialog";
 import type { AppSettings } from "@/types/generated/AppSettings";
+import type { AppUsage } from "@/types/generated/AppUsage";
 import type { AppsTick } from "@/types/generated/AppsTick";
 import type { DayUsage } from "@/types/generated/DayUsage";
 import type { ExportFormat } from "@/types/generated/ExportFormat";
+import type { ExportScope } from "@/types/generated/ExportScope";
 import type { InterfaceUsage } from "@/types/generated/InterfaceUsage";
 import type { MonthUsage } from "@/types/generated/MonthUsage";
 import type { NetworkTick } from "@/types/generated/NetworkTick";
@@ -136,9 +138,44 @@ export function getUsageByInterface(
   return invoke<InterfaceUsage[]>("get_usage_by_interface", { fromMs, toMs });
 }
 
+/** Returns top applications by combined persisted bytes within `[fromMs, toMs]`. */
+export function getTopApps(
+  fromMs: number,
+  toMs: number,
+  limit: number,
+): Promise<AppUsage[]> {
+  return invoke<AppUsage[]>("get_top_apps", { fromMs, toMs, limit });
+}
+
+/** Returns total persisted per-app bytes across all apps within `[fromMs, toMs]`. */
+export function getAppsRangeTotal(
+  fromMs: number,
+  toMs: number,
+): Promise<TotalUsage> {
+  return invoke<TotalUsage>("get_apps_range_total", { fromMs, toMs });
+}
+
+/** Returns persisted usage for `appId` grouped by local calendar day (`YYYY-MM-DD`). */
+export function getAppUsageByDay(
+  appId: string,
+  fromMs: number,
+  toMs: number,
+  tzOffsetMinutes: number,
+): Promise<DayUsage[]> {
+  return invoke<DayUsage[]>("get_app_usage_by_day", {
+    appId,
+    fromMs,
+    toMs,
+    tzOffsetMinutes,
+  });
+}
+
 /** Exports persisted hourly usage records as CSV or JSON text. */
-export function exportUsage(format: ExportFormat): Promise<string> {
-  return invoke<string>("export_usage", { format });
+export function exportUsage(
+  format: ExportFormat,
+  scope: ExportScope = "interfaces",
+): Promise<string> {
+  return invoke<string>("export_usage", { format, scope });
 }
 
 /** Opens the native OS save dialog for exporting usage data. */
@@ -161,6 +198,7 @@ export function saveExportDialog(
 export function writeExportFile(
   path: string,
   format: ExportFormat,
+  scope: ExportScope = "interfaces",
 ): Promise<void> {
-  return invoke<void>("write_export_file", { path, format });
+  return invoke<void>("write_export_file", { path, format, scope });
 }

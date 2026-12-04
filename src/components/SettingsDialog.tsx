@@ -79,6 +79,9 @@ export function SettingsDialog() {
       await resetUsageData();
       setConfirmReset(false);
       await useHistoryStore.getState().refresh();
+      if (useHistoryStore.getState().appsHasLoaded) {
+        await useHistoryStore.getState().refreshApps();
+      }
       setFeedback({ kind: "info", message: "All usage history cleared." });
     } catch (err: unknown) {
       setFeedback({

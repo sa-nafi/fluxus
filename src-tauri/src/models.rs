@@ -99,6 +99,12 @@ pub struct AppUsage {
     /// Total transmitted bytes in the queried range.
     #[ts(type = "number")]
     pub tx_bytes: u64,
+    /// UTC Unix timestamp in seconds when the app was first recorded.
+    #[ts(type = "number | null")]
+    pub first_seen: Option<i64>,
+    /// UTC Unix timestamp in seconds when the app was last recorded.
+    #[ts(type = "number | null")]
+    pub last_seen: Option<i64>,
 }
 
 /// Raw per-app hourly bucket record stored in SQLite and used for JSON/CSV exports.

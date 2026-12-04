@@ -355,7 +355,9 @@ impl UsageStorage {
                         COALESCE(a.display_name, u.app_id) AS name,
                         a.exe_path,
                         COALESCE(SUM(u.rx_bytes), 0) AS total_rx,
-                        COALESCE(SUM(u.tx_bytes), 0) AS total_tx
+                        COALESCE(SUM(u.tx_bytes), 0) AS total_tx,
+                        a.first_seen,
+                        a.last_seen
                  FROM app_usage_hourly u
                  LEFT JOIN apps a ON a.app_id = u.app_id
                  WHERE u.bucket_start >= ?1 AND u.bucket_start <= ?2
@@ -372,18 +374,45 @@ impl UsageStorage {
                 let exe_path: Option<String> = row.get(2)?;
                 let rx: i64 = row.get(3)?;
                 let tx: i64 = row.get(4)?;
+                let first_seen: Option<i64> = row.get(5)?;
+                let last_seen: Option<i64> = row.get(6)?;
                 Ok(AppUsage {
                     app_id,
                     name,
                     exe_path,
                     rx_bytes: i64_to_u64(rx),
                     tx_bytes: i64_to_u64(tx),
+                    first_seen,
+                    last_seen,
                 })
             })
             .context("execute top_apps")?;
 
         rows.collect::<Result<Vec<_>, _>>()
             .context("collect top_apps rows")
+    }
+
+    /// Returns total persisted per-app receive and transmit bytes across all apps within `[from_ms, to_ms]`.
+    pub fn apps_range_total(&self, from_ms: i64, to_ms: i64) -> anyhow::Result<TotalUsage> {
+        let (from_secs, to_secs) = ms_range_to_secs(from_ms, to_ms);
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("storage mutex poisoned"))?;
+        let (rx, tx): (i64, i64) = conn
+            .query_row(
+                "SELECT COALESCE(SUM(rx_bytes), 0), COALESCE(SUM(tx_bytes), 0)
+                 FROM app_usage_hourly
+                 WHERE bucket_start >= ?1 AND bucket_start <= ?2",
+                params![from_secs, to_secs],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .context("query apps_range_total")?;
+
+        Ok(TotalUsage {
+            rx_bytes: i64_to_u64(rx),
+            tx_bytes: i64_to_u64(tx),
+        })
     }
 
     /// Returns persisted usage for `app_id` grouped by local calendar day (`YYYY-MM-DD`) within `[from_ms, to_ms]`.
@@ -1739,6 +1768,8 @@ mod tests {
                     exe_path: Some("/usr/bin/curl".to_string()),
                     rx_bytes: 6_000,
                     tx_bytes: 1_000,
+                    first_seen: Some(3_600),
+                    last_seen: Some(7_200),
                 },
                 AppUsage {
                     app_id: "/usr/bin/git".to_string(),
@@ -1746,8 +1777,20 @@ mod tests {
                     exe_path: Some("/usr/bin/git".to_string()),
                     rx_bytes: 4_000,
                     tx_bytes: 1_000,
+                    first_seen: Some(3_600),
+                    last_seen: Some(3_600),
                 },
             ]
+        );
+
+        assert_eq!(
+            storage
+                .apps_range_total(0, 10_000_000)
+                .expect("apps range total"),
+            TotalUsage {
+                rx_bytes: 10_300,
+                tx_bytes: 2_200,
+            }
         );
     }
 
