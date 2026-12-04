@@ -163,7 +163,11 @@ describe("networkStore", () => {
 
   it("scales stale threshold for slower 2s sample intervals and deduplicates warnings", () => {
     const store = useNetworkStore.getState();
-    store.setSettings({ sampleIntervalMs: 2_000, theme: "system" });
+    store.setSettings({
+      sampleIntervalMs: 2_000,
+      theme: "system",
+      appsBannerDismissed: false,
+    });
     store.pushTick(
       makeTick(1000, { rxRate: 100, txRate: 50, rxTotal: 100, txTotal: 50 }),
       10_000,

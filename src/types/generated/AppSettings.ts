@@ -12,4 +12,8 @@ sampleIntervalMs: number,
 /**
  * Active UI theme preference.
  */
-theme: ThemePreference, };
+theme: ThemePreference, 
+/**
+ * Whether the user has dismissed the per-app TCP/UDP explanatory banner.
+ */
+appsBannerDismissed: boolean, };

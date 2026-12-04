@@ -39,4 +39,8 @@ sessionTx: number,
 /**
  * Number of currently tracked active TCP sockets for this app.
  */
-connectionCount: number, };
+connectionCount: number, 
+/**
+ * Active OS PIDs owning sockets for this app on the current tick (`[]` if vanished or UID group).
+ */
+pids: Array<number>, };

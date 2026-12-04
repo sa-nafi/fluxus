@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { AppsView } from "@/components/apps/AppsView";
 import { Dashboard } from "@/components/Dashboard";
 import { HistoryView } from "@/components/history/HistoryView";
 import { InterfaceSelect } from "@/components/InterfaceSelect";
@@ -6,19 +7,21 @@ import { SettingsDialog } from "@/components/SettingsDialog";
 import { StatusBadge } from "@/components/StatusBadge";
 import { WarningToaster } from "@/components/WarningToaster";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { useAppsFeed } from "@/hooks/useAppsFeed";
 import { useNetworkFeed } from "@/hooks/useNetworkFeed";
 
-type AppTab = "live" | "history";
+type AppTab = "live" | "apps" | "history";
 
 function App() {
   useNetworkFeed();
+  useAppsFeed();
   const [activeTab, setActiveTab] = useState<AppTab>("live");
 
   return (
     <Tabs
       value={activeTab}
       onValueChange={(value) => {
-        if (value === "live" || value === "history") {
+        if (value === "live" || value === "apps" || value === "history") {
           setActiveTab(value);
         }
       }}
@@ -34,6 +37,7 @@ function App() {
           <div className="flex flex-wrap items-center gap-3">
             <TabsList aria-label="Dashboard views">
               <TabsTrigger value="live">Live</TabsTrigger>
+              <TabsTrigger value="apps">Apps</TabsTrigger>
               <TabsTrigger value="history">History</TabsTrigger>
             </TabsList>
             {activeTab === "live" && <InterfaceSelect />}
@@ -49,6 +53,13 @@ function App() {
           className="data-[state=inactive]:hidden"
         >
           <Dashboard />
+        </TabsContent>
+        <TabsContent
+          value="apps"
+          forceMount
+          className="data-[state=inactive]:hidden"
+        >
+          <AppsView />
         </TabsContent>
         <TabsContent value="history">
           <HistoryView isActive={activeTab === "history"} />

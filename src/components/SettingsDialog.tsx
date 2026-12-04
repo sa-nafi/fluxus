@@ -55,7 +55,11 @@ export function SettingsDialog() {
     applyThemePreference(theme);
 
     try {
-      const saved = await updateSettings({ sampleIntervalMs, theme });
+      const saved = await updateSettings({
+        ...settings,
+        sampleIntervalMs,
+        theme,
+      });
       setSettings(saved);
     } catch (err: unknown) {
       setFeedback({

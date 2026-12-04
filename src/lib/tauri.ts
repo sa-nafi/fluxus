@@ -97,6 +97,11 @@ export function getTotalUsage(): Promise<TotalUsage> {
   return invoke<TotalUsage>("get_total_usage");
 }
 
+/** Returns all-time persisted receive and transmit byte totals for a single app. */
+export function getAppTotalUsage(appId: string): Promise<TotalUsage> {
+  return invoke<TotalUsage>("get_app_total_usage", { appId });
+}
+
 /** Returns persisted usage grouped by local calendar day (`YYYY-MM-DD`). */
 export function getUsageByDay(
   fromMs: number,

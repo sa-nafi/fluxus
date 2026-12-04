@@ -247,6 +247,9 @@ pub struct AppSettings {
     pub sample_interval_ms: u64,
     /// Active UI theme preference.
     pub theme: ThemePreference,
+    /// Whether the user has dismissed the per-app TCP/UDP explanatory banner.
+    #[serde(default)]
+    pub apps_banner_dismissed: bool,
 }
 
 impl Default for AppSettings {
@@ -254,6 +257,7 @@ impl Default for AppSettings {
         Self {
             sample_interval_ms: 1_000,
             theme: ThemePreference::System,
+            apps_banner_dismissed: false,
         }
     }
 }
@@ -283,6 +287,8 @@ pub struct AppSample {
     pub session_tx: u64,
     /// Number of currently tracked active TCP sockets for this app.
     pub connection_count: u32,
+    /// Active OS PIDs owning sockets for this app on the current tick (`[]` if vanished or UID group).
+    pub pids: Vec<u32>,
 }
 
 /// Unattributed bandwidth residual (`max(0, iface_total - sum(apps))`) per direction.

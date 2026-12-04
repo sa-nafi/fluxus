@@ -57,6 +57,7 @@ describe("useNetworkFeed", () => {
     mockGetSettings.mockResolvedValue({
       sampleIntervalMs: 1_000,
       theme: "system",
+      appsBannerDismissed: false,
     });
     mockGetWarnings.mockResolvedValue([]);
     mockOnNetworkTick.mockImplementation((cb: (tick: NetworkTick) => void) => {

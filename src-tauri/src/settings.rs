@@ -117,6 +117,7 @@ mod tests {
             .update(AppSettings {
                 sample_interval_ms: 50,
                 theme: ThemePreference::Dark,
+                apps_banner_dismissed: true,
             })
             .expect("update settings");
         assert_eq!(saved.sample_interval_ms, 250);

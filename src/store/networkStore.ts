@@ -69,6 +69,7 @@ const ZERO_STATS: CurrentStats = {
 const DEFAULT_SETTINGS: AppSettings = {
   sampleIntervalMs: 1_000,
   theme: "system",
+  appsBannerDismissed: false,
 };
 
 function appendSample(

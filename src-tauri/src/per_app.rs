@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::app_identity::{AppIdentity, AppIdentityResolver, DesktopIndexStore, FallbackIdentity};
@@ -147,6 +147,7 @@ struct TickAppAccum {
     rx_delta: u64,
     tx_delta: u64,
     connection_count: u32,
+    pids: BTreeSet<u32>,
 }
 
 enum ResolvedGroup {
@@ -278,14 +279,17 @@ impl PerAppEngine {
                 None => (0, 0),
             };
 
-            let resolved = if stat.inode != 0
+            let (resolved, resolved_pid) = if stat.inode != 0
                 && let Some(&pid_key) = inode_to_pid.get(&stat.inode)
                 && let Some(identity) = resolver.resolve_pid(pid_key)
             {
                 sockets_attributed = sockets_attributed.saturating_add(1);
-                ResolvedGroup::Process(identity)
+                (ResolvedGroup::Process(identity), Some(pid_key.pid))
             } else {
-                ResolvedGroup::Fallback(resolver.resolve_uid(stat.uid))
+                (
+                    ResolvedGroup::Fallback(resolver.resolve_uid(stat.uid)),
+                    None,
+                )
             };
 
             let (app_id, name, exe_path, attributed) = resolved.into_parts();
@@ -295,19 +299,29 @@ impl PerAppEngine {
                     entry.rx_delta = entry.rx_delta.saturating_add(rx_delta);
                     entry.tx_delta = entry.tx_delta.saturating_add(tx_delta);
                     entry.connection_count = entry.connection_count.saturating_add(1);
+                    if let Some(pid) = resolved_pid {
+                        entry.pids.insert(pid);
+                    }
                     if attributed && !entry.attributed {
                         entry.attributed = true;
                         entry.name = name.clone();
                         entry.exe_path = exe_path.clone();
                     }
                 })
-                .or_insert(TickAppAccum {
-                    name,
-                    exe_path,
-                    attributed,
-                    rx_delta,
-                    tx_delta,
-                    connection_count: 1,
+                .or_insert_with(|| {
+                    let mut pids = BTreeSet::new();
+                    if let Some(pid) = resolved_pid {
+                        pids.insert(pid);
+                    }
+                    TickAppAccum {
+                        name,
+                        exe_path,
+                        attributed,
+                        rx_delta,
+                        tx_delta,
+                        connection_count: 1,
+                        pids,
+                    }
                 });
         }
 
@@ -349,16 +363,26 @@ impl PerAppEngine {
         let mut sum_app_tx_rate = 0.0;
 
         for (app_id, session) in &self.apps {
-            let (rx_rate, tx_rate, connection_count) = match tick_apps.get(app_id) {
+            let (rx_rate, tx_rate, connection_count, pids) = match tick_apps.get(app_id) {
                 Some(accum) if elapsed_secs > 0.0 && !is_baseline_tick => {
                     let rx_r = (accum.rx_delta as f64) / elapsed_secs;
                     let tx_r = (accum.tx_delta as f64) / elapsed_secs;
                     sum_app_rx_rate += rx_r;
                     sum_app_tx_rate += tx_r;
-                    (rx_r, tx_r, accum.connection_count)
+                    (
+                        rx_r,
+                        tx_r,
+                        accum.connection_count,
+                        accum.pids.iter().copied().collect(),
+                    )
                 }
-                Some(accum) => (0.0, 0.0, accum.connection_count),
-                None => (0.0, 0.0, 0),
+                Some(accum) => (
+                    0.0,
+                    0.0,
+                    accum.connection_count,
+                    accum.pids.iter().copied().collect(),
+                ),
+                None => (0.0, 0.0, 0, Vec::new()),
             };
 
             all_samples.push(AppSample {
@@ -371,6 +395,7 @@ impl PerAppEngine {
                 session_rx: session.session_rx,
                 session_tx: session.session_tx,
                 connection_count,
+                pids,
             });
         }
 
