@@ -965,6 +965,7 @@ name = "fluxus"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "libc",
  "rusqlite",
  "serde",
  "serde_json",

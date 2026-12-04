@@ -13,6 +13,8 @@ pub mod models;
 pub mod sampler;
 /// Persisted JSON settings store.
 pub mod settings;
+/// Linux `NETLINK_SOCK_DIAG` TCP socket statistics collector.
+pub mod sockdiag;
 /// SQLite persistence for bandwidth usage deltas and history.
 pub mod storage;
 
