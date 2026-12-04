@@ -205,6 +205,86 @@ impl Default for AppSettings {
     }
 }
 
+/// Per-application bandwidth rates, session totals, and active connection count.
+#[derive(Debug, Clone, Serialize, PartialEq, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(rename_all = "camelCase")]
+pub struct AppSample {
+    /// Canonical executable path, `"script:<path>"`, `"comm:<name>"`, or `"uid:<n>"`.
+    pub app_id: String,
+    /// Human-readable display name.
+    pub name: String,
+    /// Canonical executable path when process attribution succeeded.
+    pub exe_path: Option<String>,
+    /// `true` if attributed to a real process, `false` for UID fallback groups.
+    pub attributed: bool,
+    /// Receive throughput in bytes per second over the last sampling interval.
+    pub rx_bytes_per_sec: f64,
+    /// Transmit throughput in bytes per second over the last sampling interval.
+    pub tx_bytes_per_sec: f64,
+    /// Cumulative received payload bytes attributed during this Fluxus session.
+    #[ts(type = "number")]
+    pub session_rx: u64,
+    /// Cumulative transmitted payload bytes attributed during this Fluxus session.
+    #[ts(type = "number")]
+    pub session_tx: u64,
+    /// Number of currently tracked active TCP sockets for this app.
+    pub connection_count: u32,
+}
+
+/// Unattributed bandwidth residual (`max(0, iface_total - sum(apps))`) per direction.
+#[derive(Debug, Clone, Copy, Default, Serialize, PartialEq, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(rename_all = "camelCase")]
+pub struct OtherTraffic {
+    /// Unattributed receive throughput in bytes per second.
+    pub rx_bytes_per_sec: f64,
+    /// Unattributed transmit throughput in bytes per second.
+    pub tx_bytes_per_sec: f64,
+}
+
+/// Per-tick diagnostics for per-app socket collection and attribution.
+#[derive(Debug, Clone, Copy, Default, Serialize, PartialEq, Eq, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(rename_all = "camelCase")]
+pub struct CollectionStats {
+    /// Number of sockets evaluated in the tick (after optional loopback filtering).
+    pub sockets_seen: u32,
+    /// Number of sockets attributed to a real process (vs UID fallback).
+    pub sockets_attributed: u32,
+    /// Wall-clock duration of socket dump + attribution + aggregation in milliseconds.
+    #[ts(type = "number")]
+    pub collection_ms: u64,
+}
+
+/// Single per-app bandwidth summary tick emitted via `"network://apps"`.
+#[derive(Debug, Clone, Serialize, PartialEq, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(rename_all = "camelCase")]
+pub struct AppsTick {
+    /// Unix epoch timestamp in milliseconds when this tick was computed.
+    #[ts(type = "number")]
+    pub timestamp_ms: u64,
+    /// Per-app samples sorted by rate desc, session total desc, then name asc.
+    pub apps: Vec<AppSample>,
+    /// Residual bandwidth not explained by tracked TCP sockets.
+    pub other: OtherTraffic,
+    /// Collector timing and attribution diagnostics.
+    pub stats: CollectionStats,
+}
+
+impl AppsTick {
+    /// Returns an empty zeroed tick before the first per-app sample completes.
+    pub fn zeroed() -> Self {
+        Self {
+            timestamp_ms: 0,
+            apps: Vec::new(),
+            other: OtherTraffic::default(),
+            stats: CollectionStats::default(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -227,5 +307,6 @@ mod tests {
         WarningEvent::export_all(&cfg).expect("export WarningEvent bindings");
         ThemePreference::export_all(&cfg).expect("export ThemePreference bindings");
         AppSettings::export_all(&cfg).expect("export AppSettings bindings");
+        AppsTick::export_all(&cfg).expect("export AppsTick bindings");
     }
 }

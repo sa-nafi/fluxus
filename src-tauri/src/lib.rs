@@ -11,6 +11,8 @@ pub mod commands;
 pub mod interfaces;
 /// Shared serializable data types for backend and frontend contracts.
 pub mod models;
+/// Pure per-application socket delta aggregation and attribution engine.
+pub mod per_app;
 /// Socket-inode to process `(pid, start_time)` attribution.
 pub mod procmap;
 /// Periodic sampling loop and rate aggregation.
@@ -98,8 +100,10 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_snapshot,
+            commands::get_apps_snapshot,
             commands::list_interfaces,
             commands::set_sample_interval,
+            commands::set_exclude_loopback,
             commands::get_warnings,
             commands::get_settings,
             commands::update_settings,

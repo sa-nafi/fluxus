@@ -4,8 +4,8 @@ use tauri::State;
 
 use crate::interfaces;
 use crate::models::{
-    AppSettings, DayUsage, ExportFormat, InterfaceUsage, MonthUsage, NetworkTick, TotalUsage,
-    WarningEvent,
+    AppSettings, AppsTick, DayUsage, ExportFormat, InterfaceUsage, MonthUsage, NetworkTick,
+    TotalUsage, WarningEvent,
 };
 use crate::sampler::{SamplerHandle, WarningState};
 use crate::settings::SettingsStore;
@@ -19,6 +19,19 @@ pub struct StorageState(pub Option<Arc<UsageStorage>>);
 #[tauri::command]
 pub async fn get_snapshot(state: State<'_, SamplerHandle>) -> Result<NetworkTick, String> {
     Ok(state.snapshot().await)
+}
+
+/// Returns the most recently sampled per-app tick, or a zeroed tick if none exists yet.
+#[tauri::command]
+pub async fn get_apps_snapshot(state: State<'_, SamplerHandle>) -> Result<AppsTick, String> {
+    Ok(state.apps_snapshot().await)
+}
+
+/// Controls whether loopback-only TCP sockets are excluded from per-app stats.
+#[tauri::command]
+pub fn set_exclude_loopback(exclude: bool, state: State<'_, SamplerHandle>) -> Result<(), String> {
+    state.set_exclude_loopback(exclude);
+    Ok(())
 }
 
 /// Returns sorted interface names from the latest tick, or reads `/proc/net/dev` if unavailable.

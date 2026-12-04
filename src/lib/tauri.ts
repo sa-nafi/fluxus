@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { save } from "@tauri-apps/plugin-dialog";
 import type { AppSettings } from "@/types/generated/AppSettings";
+import type { AppsTick } from "@/types/generated/AppsTick";
 import type { DayUsage } from "@/types/generated/DayUsage";
 import type { ExportFormat } from "@/types/generated/ExportFormat";
 import type { InterfaceUsage } from "@/types/generated/InterfaceUsage";
@@ -12,12 +13,24 @@ import type { WarningEvent } from "@/types/generated/WarningEvent";
 
 /** Tauri event emitted once per sampler tick. */
 export const NETWORK_TICK_EVENT = "network://tick";
+/** Tauri event emitted once per per-app sampler tick. */
+export const NETWORK_APPS_EVENT = "network://apps";
 /** Tauri event emitted for non-fatal backend warnings. */
 export const WARNING_EVENT = "fluxus://warning";
 
 /** Returns the most recent network tick, or a zeroed tick if none has been sampled yet. */
 export function getSnapshot(): Promise<NetworkTick> {
   return invoke<NetworkTick>("get_snapshot");
+}
+
+/** Returns the most recent per-app bandwidth tick, or a zeroed tick if none exists yet. */
+export function getAppsSnapshot(): Promise<AppsTick> {
+  return invoke<AppsTick>("get_apps_snapshot");
+}
+
+/** Updates whether loopback-only TCP sockets are excluded from per-app tracking. */
+export function setExcludeLoopback(exclude: boolean): Promise<void> {
+  return invoke<void>("set_exclude_loopback", { exclude });
 }
 
 /** Returns the sorted list of available network interface names. */
@@ -35,6 +48,11 @@ export function onNetworkTick(
   cb: (tick: NetworkTick) => void,
 ): Promise<UnlistenFn> {
   return listen<NetworkTick>(NETWORK_TICK_EVENT, (event) => cb(event.payload));
+}
+
+/** Subscribes to live `network://apps` events and returns an unlisten function. */
+export function onAppsTick(cb: (tick: AppsTick) => void): Promise<UnlistenFn> {
+  return listen<AppsTick>(NETWORK_APPS_EVENT, (event) => cb(event.payload));
 }
 
 /** Returns non-fatal backend warnings recorded since startup. */

@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -6,11 +7,15 @@ use tokio::sync::{RwLock, watch};
 use tokio::time::MissedTickBehavior;
 
 use crate::interfaces::{self, RateCalculator, RawReading};
-use crate::models::{NetworkTick, WarningEvent};
+use crate::models::{AppsTick, NetworkTick, WarningEvent};
+use crate::per_app::{PerAppEngine, ProcAppResolver};
+use crate::sockdiag::{SockDiag, SockDiagError};
 use crate::storage::{self, StorageWriter};
 
 /// Tauri event name emitted once per sampling tick.
 pub const NETWORK_TICK_EVENT: &str = "network://tick";
+/// Tauri event name emitted once per per-app sampling tick.
+pub const NETWORK_APPS_EVENT: &str = "network://apps";
 /// Tauri event name emitted when a non-fatal backend warning occurs.
 pub const WARNING_EVENT: &str = "fluxus://warning";
 /// Default sampling interval in milliseconds.
@@ -74,6 +79,8 @@ pub struct SamplerHandle {
     shutdown_tx: watch::Sender<bool>,
     interval_tx: watch::Sender<u64>,
     latest_tick: Arc<RwLock<Option<NetworkTick>>>,
+    latest_apps_tick: Arc<RwLock<Option<AppsTick>>>,
+    exclude_loopback: Arc<AtomicBool>,
     storage_writer: Option<Arc<StorageWriter>>,
 }
 
@@ -85,6 +92,20 @@ impl SamplerHandle {
             .await
             .clone()
             .unwrap_or_else(NetworkTick::zeroed)
+    }
+
+    /// Returns the latest computed [`AppsTick`], or a zeroed tick if none has been sampled yet.
+    pub async fn apps_snapshot(&self) -> AppsTick {
+        self.latest_apps_tick
+            .read()
+            .await
+            .clone()
+            .unwrap_or_else(AppsTick::zeroed)
+    }
+
+    /// Controls whether loopback-only TCP sockets are excluded from per-app tracking.
+    pub fn set_exclude_loopback(&self, exclude: bool) {
+        self.exclude_loopback.store(exclude, Ordering::Relaxed);
     }
 
     /// Returns interface names from the most recent tick, if one has been sampled.
@@ -146,11 +167,14 @@ pub fn spawn(
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (interval_tx, interval_rx) = watch::channel(clamp_interval_ms(initial_interval_ms));
     let latest_tick = Arc::new(RwLock::new(None));
+    let latest_apps_tick = Arc::new(RwLock::new(None));
+    let exclude_loopback = Arc::new(AtomicBool::new(true));
 
     let loop_latest = Arc::clone(&latest_tick);
     let loop_writer = storage_writer.clone();
     let emit_app = app.clone();
-    let warn_app = app;
+    let warn_app = app.clone();
+    let warn_state = Arc::clone(&warnings);
     tauri::async_runtime::spawn(run_loop(
         shutdown_rx,
         interval_rx,
@@ -163,7 +187,30 @@ pub fn spawn(
                 .map_err(|err| err.to_string())
         },
         move |code, message| {
-            emit_warning(&warn_app, &warnings, code, message);
+            emit_warning(&warn_app, &warn_state, code, message);
+        },
+    ));
+
+    let apps_shutdown_rx = shutdown_tx.subscribe();
+    let apps_interval_rx = interval_tx.subscribe();
+    let apps_latest_iface = Arc::clone(&latest_tick);
+    let apps_latest_apps = Arc::clone(&latest_apps_tick);
+    let apps_exclude_loopback = Arc::clone(&exclude_loopback);
+    let apps_emit_app = app.clone();
+    let apps_warn_app = app;
+    tauri::async_runtime::spawn(run_apps_loop(
+        apps_shutdown_rx,
+        apps_interval_rx,
+        apps_latest_iface,
+        apps_latest_apps,
+        apps_exclude_loopback,
+        move |tick| {
+            apps_emit_app
+                .emit(NETWORK_APPS_EVENT, tick)
+                .map_err(|err| err.to_string())
+        },
+        move |code, message| {
+            emit_warning(&apps_warn_app, &warnings, code, message);
         },
     ));
 
@@ -171,6 +218,8 @@ pub fn spawn(
         shutdown_tx,
         interval_tx,
         latest_tick,
+        latest_apps_tick,
+        exclude_loopback,
         storage_writer,
     }
 }
@@ -193,6 +242,8 @@ where
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (interval_tx, interval_rx) = watch::channel(clamp_interval_ms(initial_interval_ms));
     let latest_tick = Arc::new(RwLock::new(None));
+    let latest_apps_tick = Arc::new(RwLock::new(None));
+    let exclude_loopback = Arc::new(AtomicBool::new(true));
 
     let join = tokio::spawn(run_loop(
         shutdown_rx,
@@ -209,6 +260,8 @@ where
             shutdown_tx,
             interval_tx,
             latest_tick,
+            latest_apps_tick,
+            exclude_loopback,
             storage_writer,
         },
         join,
@@ -293,6 +346,179 @@ async fn run_loop<R, E, W>(
     }
 
     tracing::info!("network sampler stopped");
+}
+
+struct PerAppCollector {
+    sock_diag: SockDiag,
+    resolver: ProcAppResolver,
+    engine: PerAppEngine,
+}
+
+async fn run_apps_loop<E, W>(
+    mut shutdown_rx: watch::Receiver<bool>,
+    mut interval_rx: watch::Receiver<u64>,
+    latest_tick: Arc<RwLock<Option<NetworkTick>>>,
+    latest_apps_tick: Arc<RwLock<Option<AppsTick>>>,
+    exclude_loopback: Arc<AtomicBool>,
+    mut emit_fn: E,
+    mut warn_fn: W,
+) where
+    E: FnMut(&AppsTick) -> Result<(), String> + Send,
+    W: FnMut(&str, String) + Send,
+{
+    let sock_diag = match tokio::task::spawn_blocking(SockDiag::new).await {
+        Ok(Ok(sd)) => sd,
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, "sock_diag unavailable at startup; disabling per-app collection");
+            warn_fn(
+                "SOCK_DIAG_UNAVAILABLE",
+                format!("Per-app bandwidth collection disabled: {err}"),
+            );
+            return;
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "sock_diag initialization task failed; disabling per-app collection");
+            return;
+        }
+    };
+
+    let mut collector = Some(Box::new(PerAppCollector {
+        sock_diag,
+        resolver: ProcAppResolver::new(),
+        engine: PerAppEngine::new(),
+    }));
+
+    let mut period = Duration::from_millis(*interval_rx.borrow_and_update());
+    let mut ticker = tokio::time::interval(period);
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
+    loop {
+        tokio::select! {
+            biased;
+            changed = shutdown_rx.changed() => {
+                match changed {
+                    Ok(()) if *shutdown_rx.borrow_and_update() => break,
+                    Ok(()) => {}
+                    Err(_) => break,
+                }
+            }
+            changed = interval_rx.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+                period = Duration::from_millis(*interval_rx.borrow_and_update());
+                ticker = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+                ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+            }
+            _ = ticker.tick() => {
+                let iface_total = latest_tick
+                    .read()
+                    .await
+                    .as_ref()
+                    .map(|t| t.total.clone())
+                    .unwrap_or_else(|| NetworkTick::zeroed().total);
+                let exclude_lo = exclude_loopback.load(Ordering::Relaxed);
+
+                let Some(mut state) = collector.take() else {
+                    break;
+                };
+
+                let blocking_res = tokio::task::spawn_blocking(move || {
+                    let started = Instant::now();
+                    state.engine.set_exclude_loopback(exclude_lo);
+                    let res = match state.sock_diag.dump_tcp() {
+                        Ok(sockets) => {
+                            let (mut tick, deltas) = state.engine.update(
+                                sockets,
+                                &mut state.resolver,
+                                iface_total,
+                                Instant::now(),
+                            );
+                            tick.stats.collection_ms =
+                                u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                            Ok((tick, deltas))
+                        }
+                        Err(err) => Err(err),
+                    };
+                    (state, res)
+                })
+                .await;
+
+                match blocking_res {
+                    Ok((state, Ok((tick, _deltas)))) => {
+                        collector = Some(state);
+                        {
+                            let mut guard = latest_apps_tick.write().await;
+                            *guard = Some(tick.clone());
+                        }
+                        log_apps_tick_debug(&tick);
+                        if let Err(err) = emit_fn(&tick) {
+                            tracing::warn!(error = %err, "failed to emit apps tick");
+                        }
+                    }
+                    Ok((
+                        state,
+                        Err(err @ (SockDiagError::Transient(_) | SockDiagError::MalformedData(_))),
+                    )) => {
+                        collector = Some(state);
+                        tracing::warn!(error = %err, "transient sock_diag error; skipping apps tick");
+                    }
+                    Ok((
+                        _state,
+                        Err(
+                            err @ (SockDiagError::UnsupportedKernel(_)
+                            | SockDiagError::PermissionOrSocket(_)),
+                        ),
+                    )) => {
+                        tracing::warn!(error = %err, "permanent sock_diag error; disabling per-app collection");
+                        warn_fn(
+                            "SOCK_DIAG_UNAVAILABLE",
+                            format!("Per-app bandwidth collection disabled: {err}"),
+                        );
+                        break;
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "per-app collector blocking task failed; stopping per-app collection");
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    tracing::info!("per-app sampler stopped");
+}
+
+fn log_apps_tick_debug(tick: &AppsTick) {
+    if !tracing::enabled!(tracing::Level::DEBUG) {
+        return;
+    }
+    let top: Vec<String> = tick
+        .apps
+        .iter()
+        .take(5)
+        .map(|app| {
+            format!(
+                "{}(rx={:.0}B/s tx={:.0}B/s sess_rx={} sess_tx={} conns={})",
+                app.name,
+                app.rx_bytes_per_sec,
+                app.tx_bytes_per_sec,
+                app.session_rx,
+                app.session_tx,
+                app.connection_count
+            )
+        })
+        .collect();
+    tracing::debug!(
+        apps_count = tick.apps.len(),
+        sockets_seen = tick.stats.sockets_seen,
+        sockets_attributed = tick.stats.sockets_attributed,
+        collection_ms = tick.stats.collection_ms,
+        other_rx_bps = tick.other.rx_bytes_per_sec,
+        other_tx_bps = tick.other.tx_bytes_per_sec,
+        top_apps = %top.join(", "),
+        "network://apps tick"
+    );
 }
 
 fn current_timestamp_ms() -> u64 {
