@@ -1,3 +1,4 @@
+use tauri::Manager;
 use tracing_subscriber::EnvFilter;
 
 /// Tauri IPC commands exposed to the frontend.
@@ -17,14 +18,30 @@ fn init_tracing() {
     let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
 }
 
-/// Initializes logging and runs the Fluxus Tauri application.
+/// Initializes logging, starts the background sampler, and runs the Fluxus Tauri application.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     init_tracing();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
-        .invoke_handler(tauri::generate_handler![])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .setup(|app| {
+            let sampler = sampler::spawn(app.handle().clone());
+            app.manage(sampler);
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::get_snapshot,
+            commands::list_interfaces,
+            commands::set_sample_interval
+        ])
+        .build(tauri::generate_context!())
+        .expect("error while running tauri application")
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::Exit = event
+                && let Some(sampler) = app_handle.try_state::<sampler::SamplerHandle>()
+            {
+                sampler.shutdown();
+            }
+        });
 }

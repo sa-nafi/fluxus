@@ -10,7 +10,8 @@
     "tauri": "tauri",
     "lint": "eslint .",
     "format": "prettier --write .",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "gen:types": "cargo test --manifest-path src-tauri/Cargo.toml export_bindings"
   },
   "dependencies": {
     "@fontsource-variable/geist": "^5.3.0",
