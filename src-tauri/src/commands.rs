@@ -4,8 +4,8 @@ use tauri::State;
 
 use crate::interfaces;
 use crate::models::{
-    AppSettings, AppsTick, DayUsage, ExportFormat, InterfaceUsage, MonthUsage, NetworkTick,
-    TotalUsage, WarningEvent,
+    AppSettings, AppUsage, AppsTick, DayUsage, ExportFormat, ExportScope, InterfaceUsage,
+    MonthUsage, NetworkTick, TotalUsage, WarningEvent,
 };
 use crate::sampler::{SamplerHandle, WarningState};
 use crate::settings::SettingsStore;
@@ -163,14 +163,60 @@ pub async fn get_usage_by_interface(
     .await
 }
 
-/// Exports all persisted hourly usage records in CSV or JSON format.
+/// Returns top applications by combined persisted bytes within `[from_ms, to_ms]`.
+#[tauri::command]
+pub async fn get_top_apps(
+    from_ms: i64,
+    to_ms: i64,
+    limit: u32,
+    sampler: State<'_, SamplerHandle>,
+    storage: State<'_, StorageState>,
+) -> Result<Vec<AppUsage>, String> {
+    run_storage_query(sampler, storage, move |db| {
+        db.top_apps(from_ms, to_ms, limit)
+    })
+    .await
+}
+
+/// Returns persisted usage for `app_id` grouped by local calendar day (`YYYY-MM-DD`).
+#[tauri::command]
+pub async fn get_app_usage_by_day(
+    app_id: String,
+    from_ms: i64,
+    to_ms: i64,
+    tz_offset_minutes: i32,
+    sampler: State<'_, SamplerHandle>,
+    storage: State<'_, StorageState>,
+) -> Result<Vec<DayUsage>, String> {
+    run_storage_query(sampler, storage, move |db| {
+        db.app_usage_by_day(&app_id, from_ms, to_ms, tz_offset_minutes)
+    })
+    .await
+}
+
+/// Returns all-time persisted receive and transmit byte totals for `app_id`.
+#[tauri::command]
+pub async fn get_app_total_usage(
+    app_id: String,
+    sampler: State<'_, SamplerHandle>,
+    storage: State<'_, StorageState>,
+) -> Result<TotalUsage, String> {
+    run_storage_query(sampler, storage, move |db| db.app_total_usage(&app_id)).await
+}
+
+/// Exports persisted hourly usage records in CSV or JSON format for `scope` (defaults to `"interfaces"`).
 #[tauri::command]
 pub async fn export_usage(
     format: ExportFormat,
+    scope: Option<ExportScope>,
     sampler: State<'_, SamplerHandle>,
     storage: State<'_, StorageState>,
 ) -> Result<String, String> {
-    run_storage_query(sampler, storage, move |db| db.export_usage(format)).await
+    let scope = scope.unwrap_or_default();
+    run_storage_query(sampler, storage, move |db| {
+        db.export_usage_with_scope(format, scope)
+    })
+    .await
 }
 
 /// Generates CSV or JSON usage export data and writes it to the user-selected `path`.
@@ -178,10 +224,15 @@ pub async fn export_usage(
 pub async fn write_export_file(
     path: String,
     format: ExportFormat,
+    scope: Option<ExportScope>,
     sampler: State<'_, SamplerHandle>,
     storage: State<'_, StorageState>,
 ) -> Result<(), String> {
-    let contents = run_storage_query(sampler, storage, move |db| db.export_usage(format)).await?;
+    let scope = scope.unwrap_or_default();
+    let contents = run_storage_query(sampler, storage, move |db| {
+        db.export_usage_with_scope(format, scope)
+    })
+    .await?;
     tokio::task::spawn_blocking(move || std::fs::write(&path, contents))
         .await
         .map_err(|err| format!("export write task failed: {err}"))?

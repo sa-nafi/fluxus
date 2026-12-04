@@ -16,6 +16,10 @@ const DEFAULT_MAX_APPS: usize = 100;
 pub struct AppDelta {
     /// Application identifier (`exe_path`, `"script:<path>"`, `"comm:<name>"`, or `"uid:<n>"`).
     pub app_id: String,
+    /// Human-readable display name.
+    pub name: String,
+    /// Canonical executable path when process attribution succeeded.
+    pub exe_path: Option<String>,
     /// Received payload byte delta during this sampling interval.
     pub rx_delta: u64,
     /// Transmitted acknowledged payload byte delta during this sampling interval.
@@ -307,6 +311,8 @@ impl PerAppEngine {
             if accum.rx_delta > 0 || accum.tx_delta > 0 {
                 deltas.push(AppDelta {
                     app_id: app_id.clone(),
+                    name: accum.name.clone(),
+                    exe_path: accum.exe_path.clone(),
                     rx_delta: accum.rx_delta,
                     tx_delta: accum.tx_delta,
                 });
@@ -589,6 +595,8 @@ mod tests {
             deltas1,
             vec![AppDelta {
                 app_id: "/usr/bin/curl".to_string(),
+                name: "curl".to_string(),
+                exe_path: Some("/usr/bin/curl".to_string()),
                 rx_delta: 1_200,
                 tx_delta: 500,
             }]
@@ -631,6 +639,8 @@ mod tests {
             deltas1,
             vec![AppDelta {
                 app_id: "/usr/bin/git".to_string(),
+                name: "git".to_string(),
+                exe_path: Some("/usr/bin/git".to_string()),
                 rx_delta: 3_000,
                 tx_delta: 700,
             }]
@@ -696,6 +706,8 @@ mod tests {
             deltas2,
             vec![AppDelta {
                 app_id: "/usr/bin/curl".to_string(),
+                name: "curl".to_string(),
+                exe_path: Some("/usr/bin/curl".to_string()),
                 rx_delta: 800,
                 tx_delta: 400,
             }]

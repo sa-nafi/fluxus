@@ -111,6 +111,9 @@ pub fn run() {
             commands::get_usage_by_day,
             commands::get_usage_by_month,
             commands::get_usage_by_interface,
+            commands::get_top_apps,
+            commands::get_app_usage_by_day,
+            commands::get_app_total_usage,
             commands::export_usage,
             commands::write_export_file,
             commands::reset_usage_data

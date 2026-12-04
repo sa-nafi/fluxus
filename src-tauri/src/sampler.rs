@@ -191,19 +191,18 @@ pub fn spawn(
         },
     ));
 
-    let apps_shutdown_rx = shutdown_tx.subscribe();
-    let apps_interval_rx = interval_tx.subscribe();
-    let apps_latest_iface = Arc::clone(&latest_tick);
-    let apps_latest_apps = Arc::clone(&latest_apps_tick);
-    let apps_exclude_loopback = Arc::clone(&exclude_loopback);
+    let apps_ctx = AppsLoopContext {
+        shutdown_rx: shutdown_tx.subscribe(),
+        interval_rx: interval_tx.subscribe(),
+        latest_tick: Arc::clone(&latest_tick),
+        latest_apps_tick: Arc::clone(&latest_apps_tick),
+        exclude_loopback: Arc::clone(&exclude_loopback),
+        storage_writer: storage_writer.clone(),
+    };
     let apps_emit_app = app.clone();
     let apps_warn_app = app;
     tauri::async_runtime::spawn(run_apps_loop(
-        apps_shutdown_rx,
-        apps_interval_rx,
-        apps_latest_iface,
-        apps_latest_apps,
-        apps_exclude_loopback,
+        apps_ctx,
         move |tick| {
             apps_emit_app
                 .emit(NETWORK_APPS_EVENT, tick)
@@ -348,24 +347,34 @@ async fn run_loop<R, E, W>(
     tracing::info!("network sampler stopped");
 }
 
+struct AppsLoopContext {
+    shutdown_rx: watch::Receiver<bool>,
+    interval_rx: watch::Receiver<u64>,
+    latest_tick: Arc<RwLock<Option<NetworkTick>>>,
+    latest_apps_tick: Arc<RwLock<Option<AppsTick>>>,
+    exclude_loopback: Arc<AtomicBool>,
+    storage_writer: Option<Arc<StorageWriter>>,
+}
+
 struct PerAppCollector {
     sock_diag: SockDiag,
     resolver: ProcAppResolver,
     engine: PerAppEngine,
 }
 
-async fn run_apps_loop<E, W>(
-    mut shutdown_rx: watch::Receiver<bool>,
-    mut interval_rx: watch::Receiver<u64>,
-    latest_tick: Arc<RwLock<Option<NetworkTick>>>,
-    latest_apps_tick: Arc<RwLock<Option<AppsTick>>>,
-    exclude_loopback: Arc<AtomicBool>,
-    mut emit_fn: E,
-    mut warn_fn: W,
-) where
+async fn run_apps_loop<E, W>(ctx: AppsLoopContext, mut emit_fn: E, mut warn_fn: W)
+where
     E: FnMut(&AppsTick) -> Result<(), String> + Send,
     W: FnMut(&str, String) + Send,
 {
+    let AppsLoopContext {
+        mut shutdown_rx,
+        mut interval_rx,
+        latest_tick,
+        latest_apps_tick,
+        exclude_loopback,
+        storage_writer,
+    } = ctx;
     let sock_diag = match tokio::task::spawn_blocking(SockDiag::new).await {
         Ok(Ok(sd)) => sd,
         Ok(Err(err)) => {
@@ -445,8 +454,11 @@ async fn run_apps_loop<E, W>(
                 .await;
 
                 match blocking_res {
-                    Ok((state, Ok((tick, _deltas)))) => {
+                    Ok((state, Ok((tick, deltas)))) => {
                         collector = Some(state);
+                        if let Some(writer) = &storage_writer {
+                            writer.record_apps(storage::current_utc_secs(), deltas);
+                        }
                         {
                             let mut guard = latest_apps_tick.write().await;
                             *guard = Some(tick.clone());

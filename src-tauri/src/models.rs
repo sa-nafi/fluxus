@@ -82,6 +82,59 @@ pub struct TotalUsage {
     pub tx_bytes: u64,
 }
 
+/// Persisted receive and transmit totals grouped by application within a queried range.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(rename_all = "camelCase")]
+pub struct AppUsage {
+    /// Application identifier (`exe_path`, `"script:<path>"`, `"comm:<name>"`, or `"uid:<n>"`).
+    pub app_id: String,
+    /// Human-readable display name.
+    pub name: String,
+    /// Executable path when available.
+    pub exe_path: Option<String>,
+    /// Total received bytes in the queried range.
+    #[ts(type = "number")]
+    pub rx_bytes: u64,
+    /// Total transmitted bytes in the queried range.
+    #[ts(type = "number")]
+    pub tx_bytes: u64,
+}
+
+/// Raw per-app hourly bucket record stored in SQLite and used for JSON/CSV exports.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(rename_all = "camelCase")]
+pub struct AppHourlyUsageRow {
+    /// UTC Unix timestamp in seconds aligned to the start of the hour.
+    #[ts(type = "number")]
+    pub bucket_start: i64,
+    /// Application identifier.
+    pub app_id: String,
+    /// Application display name.
+    pub name: String,
+    /// Executable path when available.
+    pub exe_path: Option<String>,
+    /// Received bytes persisted for this hour and app.
+    #[ts(type = "number")]
+    pub rx_bytes: u64,
+    /// Transmitted bytes persisted for this hour and app.
+    #[ts(type = "number")]
+    pub tx_bytes: u64,
+}
+
+/// Dataset scope for CSV/JSON usage exports.
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(rename_all = "lowercase")]
+pub enum ExportScope {
+    /// Hourly per-interface usage records (default, Phase 1 behavior).
+    #[default]
+    Interfaces,
+    /// Hourly per-application usage records joined with app metadata.
+    Apps,
+}
+
 /// Persisted receive and transmit totals grouped by local calendar day (`YYYY-MM-DD`).
 #[derive(Debug, Clone, Serialize, PartialEq, Eq, TS)]
 #[serde(rename_all = "camelCase")]
@@ -308,5 +361,8 @@ mod tests {
         ThemePreference::export_all(&cfg).expect("export ThemePreference bindings");
         AppSettings::export_all(&cfg).expect("export AppSettings bindings");
         AppsTick::export_all(&cfg).expect("export AppsTick bindings");
+        AppUsage::export_all(&cfg).expect("export AppUsage bindings");
+        AppHourlyUsageRow::export_all(&cfg).expect("export AppHourlyUsageRow bindings");
+        ExportScope::export_all(&cfg).expect("export ExportScope bindings");
     }
 }
