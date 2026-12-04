@@ -6,6 +6,7 @@ use tauri::{AppHandle, Emitter};
 use tokio::sync::{RwLock, watch};
 use tokio::time::MissedTickBehavior;
 
+use crate::app_identity::DesktopIndexStore;
 use crate::interfaces::{self, RateCalculator, RawReading};
 use crate::models::{AppsTick, NetworkTick, WarningEvent};
 use crate::per_app::{PerAppEngine, ProcAppResolver};
@@ -163,6 +164,7 @@ pub fn spawn(
     initial_interval_ms: u64,
     storage_writer: Option<Arc<StorageWriter>>,
     warnings: Arc<WarningState>,
+    desktop_index: Arc<DesktopIndexStore>,
 ) -> SamplerHandle {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (interval_tx, interval_rx) = watch::channel(clamp_interval_ms(initial_interval_ms));
@@ -198,6 +200,7 @@ pub fn spawn(
         latest_apps_tick: Arc::clone(&latest_apps_tick),
         exclude_loopback: Arc::clone(&exclude_loopback),
         storage_writer: storage_writer.clone(),
+        desktop_index,
     };
     let apps_emit_app = app.clone();
     let apps_warn_app = app;
@@ -354,6 +357,7 @@ struct AppsLoopContext {
     latest_apps_tick: Arc<RwLock<Option<AppsTick>>>,
     exclude_loopback: Arc<AtomicBool>,
     storage_writer: Option<Arc<StorageWriter>>,
+    desktop_index: Arc<DesktopIndexStore>,
 }
 
 struct PerAppCollector {
@@ -374,6 +378,7 @@ where
         latest_apps_tick,
         exclude_loopback,
         storage_writer,
+        desktop_index,
     } = ctx;
     let sock_diag = match tokio::task::spawn_blocking(SockDiag::new).await {
         Ok(Ok(sd)) => sd,
@@ -393,7 +398,7 @@ where
 
     let mut collector = Some(Box::new(PerAppCollector {
         sock_diag,
-        resolver: ProcAppResolver::new(),
+        resolver: ProcAppResolver::with_desktop_index(desktop_index),
         engine: PerAppEngine::new(),
     }));
 

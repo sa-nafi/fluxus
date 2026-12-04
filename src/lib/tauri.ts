@@ -33,6 +33,16 @@ export function setExcludeLoopback(exclude: boolean): Promise<void> {
   return invoke<void>("set_exclude_loopback", { exclude });
 }
 
+/** Fetches a small PNG/SVG data URI icon for `appId`, or `null` if unavailable. */
+export function getAppIcon(appId: string): Promise<string | null> {
+  return invoke<string | null>("get_app_icon", { appId });
+}
+
+/** Forces an immediate refresh of the backend `.desktop` entry index. */
+export function refreshDesktopIndex(): Promise<void> {
+  return invoke<void>("refresh_desktop_index");
+}
+
 /** Returns the sorted list of available network interface names. */
 export function listInterfaces(): Promise<string[]> {
   return invoke<string[]>("list_interfaces");

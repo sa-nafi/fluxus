@@ -85,22 +85,33 @@ pub fn run() {
                 }
             };
 
+            let desktop_index = Arc::new(app_identity::DesktopIndexStore::new());
+            desktop_index.trigger_background_refresh();
+            let icon_resolver = Arc::new(app_identity::AppIconResolver::new(Arc::clone(
+                &desktop_index,
+            )));
+
             let sampler = sampler::spawn(
                 app.handle().clone(),
                 initial_interval_ms,
                 writer,
                 Arc::clone(&warnings),
+                Arc::clone(&desktop_index),
             );
 
             app.manage(settings_store);
             app.manage(warnings);
             app.manage(storage_state);
+            app.manage(desktop_index);
+            app.manage(icon_resolver);
             app.manage(sampler);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_snapshot,
             commands::get_apps_snapshot,
+            commands::get_app_icon,
+            commands::refresh_desktop_index,
             commands::list_interfaces,
             commands::set_sample_interval,
             commands::set_exclude_loopback,

@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use crate::app_identity::{AppIdentity, AppIdentityResolver, FallbackIdentity};
+use crate::app_identity::{AppIdentity, AppIdentityResolver, DesktopIndexStore, FallbackIdentity};
 use crate::models::{AggregateSample, AppSample, AppsTick, CollectionStats, OtherTraffic};
 use crate::procmap::{PidKey, ProcMap};
 use crate::sockdiag::{SocketStat, is_loopback};
@@ -75,6 +75,14 @@ impl ProcAppResolver {
     /// Creates a [`ProcAppResolver`] backed by `/proc` and `/etc/passwd`.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates a [`ProcAppResolver`] sharing an existing [`DesktopIndexStore`].
+    pub fn with_desktop_index(desktop_index: std::sync::Arc<DesktopIndexStore>) -> Self {
+        Self {
+            proc_map: ProcMap::new(),
+            identity: AppIdentityResolver::with_desktop_index(desktop_index),
+        }
     }
 }
 

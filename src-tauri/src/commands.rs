@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use tauri::State;
 
+use crate::app_identity::{AppIconResolver, DesktopIndexStore};
 use crate::interfaces;
 use crate::models::{
     AppSettings, AppUsage, AppsTick, DayUsage, ExportFormat, ExportScope, InterfaceUsage,
@@ -32,6 +33,29 @@ pub async fn get_apps_snapshot(state: State<'_, SamplerHandle>) -> Result<AppsTi
 pub fn set_exclude_loopback(exclude: bool, state: State<'_, SamplerHandle>) -> Result<(), String> {
     state.set_exclude_loopback(exclude);
     Ok(())
+}
+
+/// Resolves and caches a small PNG/SVG data URI icon for `app_id`, returning `None` if unavailable.
+#[tauri::command]
+pub async fn get_app_icon(
+    app_id: String,
+    icons: State<'_, Arc<AppIconResolver>>,
+) -> Result<Option<String>, String> {
+    let icons = Arc::clone(&*icons);
+    tokio::task::spawn_blocking(move || icons.get_app_icon(&app_id))
+        .await
+        .map_err(|err| format!("app icon lookup task failed: {err}"))
+}
+
+/// Triggers a synchronous background refresh of the cached `.desktop` entry index.
+#[tauri::command]
+pub async fn refresh_desktop_index(
+    desktop_index: State<'_, Arc<DesktopIndexStore>>,
+) -> Result<(), String> {
+    let desktop_index = Arc::clone(&*desktop_index);
+    tokio::task::spawn_blocking(move || desktop_index.refresh_blocking())
+        .await
+        .map_err(|err| format!("desktop index refresh task failed: {err}"))
 }
 
 /// Returns sorted interface names from the latest tick, or reads `/proc/net/dev` if unavailable.
