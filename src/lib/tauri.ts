@@ -1,6 +1,11 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import type { DayUsage } from "@/types/generated/DayUsage";
+import type { ExportFormat } from "@/types/generated/ExportFormat";
+import type { InterfaceUsage } from "@/types/generated/InterfaceUsage";
+import type { MonthUsage } from "@/types/generated/MonthUsage";
 import type { NetworkTick } from "@/types/generated/NetworkTick";
+import type { TotalUsage } from "@/types/generated/TotalUsage";
 
 /** Tauri event emitted once per sampler tick. */
 export const NETWORK_TICK_EVENT = "network://tick";
@@ -25,4 +30,48 @@ export function onNetworkTick(
   cb: (tick: NetworkTick) => void,
 ): Promise<UnlistenFn> {
   return listen<NetworkTick>(NETWORK_TICK_EVENT, (event) => cb(event.payload));
+}
+
+/** Returns all-time persisted receive and transmit byte totals. */
+export function getTotalUsage(): Promise<TotalUsage> {
+  return invoke<TotalUsage>("get_total_usage");
+}
+
+/** Returns persisted usage grouped by local calendar day (`YYYY-MM-DD`). */
+export function getUsageByDay(
+  fromMs: number,
+  toMs: number,
+  tzOffsetMinutes: number,
+): Promise<DayUsage[]> {
+  return invoke<DayUsage[]>("get_usage_by_day", {
+    fromMs,
+    toMs,
+    tzOffsetMinutes,
+  });
+}
+
+/** Returns persisted usage grouped by local calendar month (`YYYY-MM`). */
+export function getUsageByMonth(
+  fromMs: number,
+  toMs: number,
+  tzOffsetMinutes: number,
+): Promise<MonthUsage[]> {
+  return invoke<MonthUsage[]>("get_usage_by_month", {
+    fromMs,
+    toMs,
+    tzOffsetMinutes,
+  });
+}
+
+/** Returns persisted usage grouped by interface within `[fromMs, toMs]`. */
+export function getUsageByInterface(
+  fromMs: number,
+  toMs: number,
+): Promise<InterfaceUsage[]> {
+  return invoke<InterfaceUsage[]>("get_usage_by_interface", { fromMs, toMs });
+}
+
+/** Exports persisted hourly usage records as CSV or JSON text. */
+export function exportUsage(format: ExportFormat): Promise<string> {
+  return invoke<string>("export_usage", { format });
 }

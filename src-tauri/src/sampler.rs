@@ -7,6 +7,7 @@ use tokio::time::MissedTickBehavior;
 
 use crate::interfaces::{self, RateCalculator, RawReading};
 use crate::models::NetworkTick;
+use crate::storage::{self, StorageWriter};
 
 /// Tauri event name emitted once per sampling tick.
 pub const NETWORK_TICK_EVENT: &str = "network://tick";
@@ -23,6 +24,7 @@ pub struct SamplerHandle {
     shutdown_tx: watch::Sender<bool>,
     interval_tx: watch::Sender<u64>,
     latest_tick: Arc<RwLock<Option<NetworkTick>>>,
+    storage_writer: Option<Arc<StorageWriter>>,
 }
 
 impl SamplerHandle {
@@ -52,9 +54,24 @@ impl SamplerHandle {
             .map_err(|_| "sampler is not running".to_string())
     }
 
-    /// Signals the background sampler task to stop gracefully.
+    /// Returns a handle to the storage writer, if persistence is attached.
+    pub fn storage_writer(&self) -> Option<Arc<StorageWriter>> {
+        self.storage_writer.clone()
+    }
+
+    /// Configures usage history retention in days (`None` or `Some(0)` keeps all history).
+    pub fn set_retention_days(&self, days: Option<u32>) {
+        if let Some(writer) = &self.storage_writer {
+            writer.set_retention_days(days);
+        }
+    }
+
+    /// Signals the background sampler task to stop and flushes pending usage deltas.
     pub fn shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
+        if let Some(writer) = &self.storage_writer {
+            writer.shutdown();
+        }
     }
 }
 
@@ -70,16 +87,18 @@ pub fn clamp_interval_ms(ms: u64) -> u64 {
 }
 
 /// Spawns the background network sampling task on Tauri's async runtime.
-pub fn spawn(app: AppHandle) -> SamplerHandle {
+pub fn spawn(app: AppHandle, storage_writer: Option<Arc<StorageWriter>>) -> SamplerHandle {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (interval_tx, interval_rx) = watch::channel(DEFAULT_INTERVAL_MS);
     let latest_tick = Arc::new(RwLock::new(None));
 
     let loop_latest = Arc::clone(&latest_tick);
+    let loop_writer = storage_writer.clone();
     tauri::async_runtime::spawn(run_loop(
         shutdown_rx,
         interval_rx,
         loop_latest,
+        loop_writer,
         interfaces::read_interfaces,
         move |tick| {
             app.emit(NETWORK_TICK_EVENT, tick)
@@ -91,6 +110,7 @@ pub fn spawn(app: AppHandle) -> SamplerHandle {
         shutdown_tx,
         interval_tx,
         latest_tick,
+        storage_writer,
     }
 }
 
@@ -98,6 +118,7 @@ async fn run_loop<R, E>(
     mut shutdown_rx: watch::Receiver<bool>,
     mut interval_rx: watch::Receiver<u64>,
     latest_tick: Arc<RwLock<Option<NetworkTick>>>,
+    storage_writer: Option<Arc<StorageWriter>>,
     read_fn: R,
     mut emit_fn: E,
 ) where
@@ -131,7 +152,10 @@ async fn run_loop<R, E>(
             _ = ticker.tick() => {
                 match tokio::task::spawn_blocking(read_fn).await {
                     Ok(Ok(readings)) => {
-                        let tick = calculator.update(readings, Instant::now());
+                        let (tick, deltas) = calculator.update_with_deltas(readings, Instant::now());
+                        if let Some(writer) = &storage_writer {
+                            writer.record(storage::current_utc_secs(), deltas);
+                        }
                         {
                             let mut guard = latest_tick.write().await;
                             *guard = Some(tick.clone());
@@ -194,6 +218,7 @@ mod tests {
             shutdown_tx,
             interval_tx,
             latest_tick: Arc::clone(&latest_tick),
+            storage_writer: None,
         };
 
         let emitted = Arc::new(std::sync::Mutex::new(Vec::<NetworkTick>::new()));
@@ -203,6 +228,7 @@ mod tests {
             shutdown_rx,
             interval_rx,
             Arc::clone(&latest_tick),
+            None,
             flaky_reader,
             move |tick| {
                 emitted_clone

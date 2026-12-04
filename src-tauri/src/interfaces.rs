@@ -36,6 +36,17 @@ pub struct RawReading {
     pub is_up: bool,
 }
 
+/// Per-interface byte deltas computed over a single sampling interval.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InterfaceDelta {
+    /// Interface name (excludes `"lo"` when produced for storage).
+    pub name: String,
+    /// Received byte delta during this interval (0 on baseline or counter reset).
+    pub rx_bytes: u64,
+    /// Transmitted byte delta during this interval (0 on baseline or counter reset).
+    pub tx_bytes: u64,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct CounterSnapshot {
     rx_bytes: u64,
@@ -57,6 +68,15 @@ impl RateCalculator {
 
     /// Computes per-interface rates and non-loopback aggregate totals for `readings` at `now`.
     pub fn update(&mut self, readings: Vec<RawReading>, now: Instant) -> NetworkTick {
+        self.update_with_deltas(readings, now).0
+    }
+
+    /// Computes a `NetworkTick` along with per-interface byte deltas for non-loopback interfaces.
+    pub fn update_with_deltas(
+        &mut self,
+        readings: Vec<RawReading>,
+        now: Instant,
+    ) -> (NetworkTick, Vec<InterfaceDelta>) {
         let elapsed_secs = self
             .last_tick
             .map(|prev| now.saturating_duration_since(prev).as_secs_f64())
@@ -64,6 +84,7 @@ impl RateCalculator {
 
         let mut next_previous = HashMap::with_capacity(readings.len());
         let mut interfaces = Vec::with_capacity(readings.len());
+        let mut deltas = Vec::with_capacity(readings.len());
 
         let mut total_rx_rate = 0.0;
         let mut total_tx_rate = 0.0;
@@ -71,24 +92,21 @@ impl RateCalculator {
         let mut total_tx_bytes: u64 = 0;
 
         for reading in readings {
-            let (rx_rate, tx_rate) = match self.previous.get(&reading.name) {
-                Some(prev) if elapsed_secs > 0.0 => (
-                    compute_rate(
-                        reading.rx_bytes,
-                        prev.rx_bytes,
-                        elapsed_secs,
-                        &reading.name,
-                        "rx",
-                    ),
-                    compute_rate(
-                        reading.tx_bytes,
-                        prev.tx_bytes,
-                        elapsed_secs,
-                        &reading.name,
-                        "tx",
-                    ),
+            let (rx_delta, tx_delta) = match self.previous.get(&reading.name) {
+                Some(prev) => (
+                    compute_delta(reading.rx_bytes, prev.rx_bytes, &reading.name, "rx"),
+                    compute_delta(reading.tx_bytes, prev.tx_bytes, &reading.name, "tx"),
                 ),
-                _ => (0.0, 0.0),
+                None => (0, 0),
+            };
+
+            let (rx_rate, tx_rate) = if elapsed_secs > 0.0 {
+                (
+                    (rx_delta as f64) / elapsed_secs,
+                    (tx_delta as f64) / elapsed_secs,
+                )
+            } else {
+                (0.0, 0.0)
             };
 
             if reading.name != "lo" {
@@ -96,6 +114,13 @@ impl RateCalculator {
                 total_tx_rate += tx_rate;
                 total_rx_bytes = total_rx_bytes.saturating_add(reading.rx_bytes);
                 total_tx_bytes = total_tx_bytes.saturating_add(reading.tx_bytes);
+                if rx_delta > 0 || tx_delta > 0 {
+                    deltas.push(InterfaceDelta {
+                        name: reading.name.clone(),
+                        rx_bytes: rx_delta,
+                        tx_bytes: tx_delta,
+                    });
+                }
             }
 
             next_previous.insert(
@@ -120,7 +145,7 @@ impl RateCalculator {
         self.previous = next_previous;
         self.last_tick = Some(now);
 
-        NetworkTick {
+        let tick = NetworkTick {
             timestamp_ms: current_timestamp_ms(),
             interfaces,
             total: AggregateSample {
@@ -129,7 +154,9 @@ impl RateCalculator {
                 rx_total: total_rx_bytes,
                 tx_total: total_tx_bytes,
             },
-        }
+        };
+
+        (tick, deltas)
     }
 }
 
@@ -265,13 +292,7 @@ fn parse_proc_net_dev_line(line: &str, line_num: usize) -> Option<ProcNetDevEntr
     })
 }
 
-fn compute_rate(
-    current: u64,
-    previous: u64,
-    elapsed_secs: f64,
-    iface: &str,
-    direction: &str,
-) -> f64 {
+fn compute_delta(current: u64, previous: u64, iface: &str, direction: &str) -> u64 {
     if current < previous {
         tracing::warn!(
             iface,
@@ -280,9 +301,9 @@ fn compute_rate(
             current,
             "interface byte counter went backwards; resetting interval delta to 0"
         );
-        return 0.0;
+        return 0;
     }
-    ((current - previous) as f64) / elapsed_secs
+    current - previous
 }
 
 fn current_timestamp_ms() -> u64 {

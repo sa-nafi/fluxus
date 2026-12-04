@@ -1,4 +1,4 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 /// Per-interface bandwidth rates and cumulative kernel byte counters.
@@ -69,6 +69,93 @@ impl NetworkTick {
     }
 }
 
+/// All-time persisted receive and transmit byte totals.
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(rename_all = "camelCase")]
+pub struct TotalUsage {
+    /// Total persisted received bytes across all interfaces and hours.
+    #[ts(type = "number")]
+    pub rx_bytes: u64,
+    /// Total persisted transmitted bytes across all interfaces and hours.
+    #[ts(type = "number")]
+    pub tx_bytes: u64,
+}
+
+/// Persisted receive and transmit totals grouped by local calendar day (`YYYY-MM-DD`).
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(rename_all = "camelCase")]
+pub struct DayUsage {
+    /// Local calendar date formatted as `YYYY-MM-DD`.
+    pub date: String,
+    /// Received bytes during this local calendar day.
+    #[ts(type = "number")]
+    pub rx_bytes: u64,
+    /// Transmitted bytes during this local calendar day.
+    #[ts(type = "number")]
+    pub tx_bytes: u64,
+}
+
+/// Persisted receive and transmit totals grouped by local calendar month (`YYYY-MM`).
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(rename_all = "camelCase")]
+pub struct MonthUsage {
+    /// Local calendar month formatted as `YYYY-MM`.
+    pub month: String,
+    /// Received bytes during this local calendar month.
+    #[ts(type = "number")]
+    pub rx_bytes: u64,
+    /// Transmitted bytes during this local calendar month.
+    #[ts(type = "number")]
+    pub tx_bytes: u64,
+}
+
+/// Persisted receive and transmit totals grouped by network interface name.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(rename_all = "camelCase")]
+pub struct InterfaceUsage {
+    /// Network interface name (for example, `"eth0"` or `"wlan0"`).
+    pub interface: String,
+    /// Received bytes for this interface in the queried range.
+    #[ts(type = "number")]
+    pub rx_bytes: u64,
+    /// Transmitted bytes for this interface in the queried range.
+    #[ts(type = "number")]
+    pub tx_bytes: u64,
+}
+
+/// Raw hourly bucket record stored in SQLite and used for JSON/CSV exports.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(rename_all = "camelCase")]
+pub struct HourlyUsageRow {
+    /// UTC Unix timestamp in seconds aligned to the start of the hour.
+    #[ts(type = "number")]
+    pub bucket_start: i64,
+    /// Network interface name.
+    pub interface: String,
+    /// Received bytes persisted for this hour and interface.
+    #[ts(type = "number")]
+    pub rx_bytes: u64,
+    /// Transmitted bytes persisted for this hour and interface.
+    #[ts(type = "number")]
+    pub tx_bytes: u64,
+}
+
+/// Supported file formats for usage export.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(rename_all = "lowercase")]
+pub enum ExportFormat {
+    /// Comma-separated values.
+    Csv,
+    /// Pretty-printed JSON array of hourly usage records.
+    Json,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -81,6 +168,12 @@ mod tests {
         let cfg = ts_rs::Config::default()
             .with_out_dir(&out_dir)
             .with_large_int("number");
-        NetworkTick::export_all(&cfg).expect("export TypeScript bindings");
+        NetworkTick::export_all(&cfg).expect("export NetworkTick bindings");
+        TotalUsage::export_all(&cfg).expect("export TotalUsage bindings");
+        DayUsage::export_all(&cfg).expect("export DayUsage bindings");
+        MonthUsage::export_all(&cfg).expect("export MonthUsage bindings");
+        InterfaceUsage::export_all(&cfg).expect("export InterfaceUsage bindings");
+        HourlyUsageRow::export_all(&cfg).expect("export HourlyUsageRow bindings");
+        ExportFormat::export_all(&cfg).expect("export ExportFormat bindings");
     }
 }

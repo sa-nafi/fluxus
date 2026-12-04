@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use tauri::Manager;
 use tracing_subscriber::EnvFilter;
 
@@ -18,7 +20,7 @@ fn init_tracing() {
     let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
 }
 
-/// Initializes logging, starts the background sampler, and runs the Fluxus Tauri application.
+/// Initializes logging, opens SQLite storage, starts the background sampler, and runs Fluxus.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     init_tracing();
@@ -26,14 +28,25 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
-            let sampler = sampler::spawn(app.handle().clone());
+            let app_data_dir = app.path().app_data_dir()?;
+            let db_path = app_data_dir.join("fluxus.db");
+            let db = Arc::new(storage::UsageStorage::open(&db_path)?);
+            let writer = Arc::new(storage::StorageWriter::spawn(Arc::clone(&db))?);
+            let sampler = sampler::spawn(app.handle().clone(), Some(writer));
+
+            app.manage(db);
             app.manage(sampler);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_snapshot,
             commands::list_interfaces,
-            commands::set_sample_interval
+            commands::set_sample_interval,
+            commands::get_total_usage,
+            commands::get_usage_by_day,
+            commands::get_usage_by_month,
+            commands::get_usage_by_interface,
+            commands::export_usage
         ])
         .build(tauri::generate_context!())
         .expect("error while running tauri application")

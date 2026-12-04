@@ -73,17 +73,15 @@ describe("networkStore", () => {
 
   it("caps ring buffer at 120 samples", () => {
     for (let i = 1; i <= MAX_SAMPLES + 15; i += 1) {
-      useNetworkStore
-        .getState()
-        .pushTick(
-          makeTick(i * 1000, {
-            rxRate: i,
-            txRate: i * 2,
-            rxTotal: i,
-            txTotal: i,
-          }),
-          i * 1000,
-        );
+      useNetworkStore.getState().pushTick(
+        makeTick(i * 1000, {
+          rxRate: i,
+          txRate: i * 2,
+          rxTotal: i,
+          txTotal: i,
+        }),
+        i * 1000,
+      );
     }
 
     const series = selectSeries(useNetworkStore.getState());
