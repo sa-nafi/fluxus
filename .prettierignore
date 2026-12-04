@@ -1,0 +1,8 @@
+dist
+node_modules
+src-tauri/target
+src-tauri/gen
+package-lock.json
+Cargo.lock
+README.md
+AGENTS.md
