@@ -160,4 +160,35 @@ describe("networkStore", () => {
     );
     expect(useNetworkStore.getState().status).toBe("live");
   });
+
+  it("scales stale threshold for slower 2s sample intervals and deduplicates warnings", () => {
+    const store = useNetworkStore.getState();
+    store.setSettings({ sampleIntervalMs: 2_000, theme: "system" });
+    store.pushTick(
+      makeTick(1000, { rxRate: 100, txRate: 50, rxTotal: 100, txTotal: 50 }),
+      10_000,
+    );
+
+    // 2s * 2 = 4s threshold: 3.5s should still be live
+    store.markStaleIfNeeded(13_500);
+    expect(useNetworkStore.getState().status).toBe("live");
+
+    store.markStaleIfNeeded(14_001);
+    expect(useNetworkStore.getState().status).toBe("stale");
+
+    store.addWarning({
+      code: "STORAGE_UNAVAILABLE",
+      message: "Disk read-only",
+      timestampMs: 1_000,
+    });
+    store.addWarning({
+      code: "STORAGE_UNAVAILABLE",
+      message: "Disk read-only",
+      timestampMs: 2_000,
+    });
+    expect(useNetworkStore.getState().warnings).toHaveLength(1);
+
+    store.dismissWarning(0);
+    expect(useNetworkStore.getState().warnings).toHaveLength(0);
+  });
 });

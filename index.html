@@ -6,7 +6,16 @@
     <title>Fluxus</title>
     <script>
       (function () {
-        var isDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
+        var saved = null;
+        try {
+          saved = window.localStorage.getItem("fluxus.theme");
+        } catch (e) {}
+        var isDark =
+          saved === "dark"
+            ? true
+            : saved === "light"
+              ? false
+              : window.matchMedia("(prefers-color-scheme: dark)").matches;
         document.documentElement.classList.toggle("dark", isDark);
       })();
     </script>

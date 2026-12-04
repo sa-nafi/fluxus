@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 
@@ -77,10 +77,34 @@ impl RateCalculator {
         readings: Vec<RawReading>,
         now: Instant,
     ) -> (NetworkTick, Vec<InterfaceDelta>) {
-        let elapsed_secs = self
+        self.update_with_max_gap(readings, now, None)
+    }
+
+    /// Computes a `NetworkTick` and deltas while re-baselining counters if the elapsed time
+    /// since the previous tick exceeds `max_gap` (preventing spikes after system suspend/resume).
+    pub fn update_with_max_gap(
+        &mut self,
+        readings: Vec<RawReading>,
+        now: Instant,
+        max_gap: Option<Duration>,
+    ) -> (NetworkTick, Vec<InterfaceDelta>) {
+        let elapsed = self
             .last_tick
-            .map(|prev| now.saturating_duration_since(prev).as_secs_f64())
-            .unwrap_or(0.0);
+            .map(|prev| now.saturating_duration_since(prev));
+        let gap_exceeded = matches!((elapsed, max_gap), (Some(e), Some(limit)) if e > limit);
+
+        if gap_exceeded {
+            tracing::info!(
+                elapsed_ms = elapsed.map(|d| d.as_millis()).unwrap_or(0),
+                "sampling gap exceeded threshold; re-baselining counters to prevent spike"
+            );
+        }
+
+        let elapsed_secs = if gap_exceeded {
+            0.0
+        } else {
+            elapsed.map(|d| d.as_secs_f64()).unwrap_or(0.0)
+        };
 
         let mut next_previous = HashMap::with_capacity(readings.len());
         let mut interfaces = Vec::with_capacity(readings.len());
@@ -92,12 +116,16 @@ impl RateCalculator {
         let mut total_tx_bytes: u64 = 0;
 
         for reading in readings {
-            let (rx_delta, tx_delta) = match self.previous.get(&reading.name) {
-                Some(prev) => (
-                    compute_delta(reading.rx_bytes, prev.rx_bytes, &reading.name, "rx"),
-                    compute_delta(reading.tx_bytes, prev.tx_bytes, &reading.name, "tx"),
-                ),
-                None => (0, 0),
+            let (rx_delta, tx_delta) = if gap_exceeded {
+                (0, 0)
+            } else {
+                match self.previous.get(&reading.name) {
+                    Some(prev) => (
+                        compute_delta(reading.rx_bytes, prev.rx_bytes, &reading.name, "rx"),
+                        compute_delta(reading.tx_bytes, prev.tx_bytes, &reading.name, "tx"),
+                    ),
+                    None => (0, 0),
+                }
             };
 
             let (rx_rate, tx_rate) = if elapsed_secs > 0.0 {
@@ -615,5 +643,31 @@ bad_tx: 100 1 0 0 0 0 0 0 not_a_num 1 0 0 0 0 0 0
         let tick = calc.update(next, Instant::now());
         let json = serde_json::to_string_pretty(&tick).expect("serialize host tick");
         println!("{json}");
+    }
+
+    #[test]
+    fn long_gap_exceeding_max_gap_rebaselines_without_spike() {
+        let mut calc = RateCalculator::new();
+        let t0 = Instant::now();
+        let max_gap = Some(Duration::from_secs(5));
+
+        calc.update_with_max_gap(vec![reading("eth0", 1_000, 1_000, true)], t0, max_gap);
+
+        // Simulate 60-second system suspend with accumulated bytes
+        let t1 = t0 + Duration::from_secs(60);
+        let (post_resume, deltas) =
+            calc.update_with_max_gap(vec![reading("eth0", 1_001_000, 501_000, true)], t1, max_gap);
+        assert_eq!(post_resume.interfaces[0].rx_bytes_per_sec, 0.0);
+        assert_eq!(post_resume.interfaces[0].tx_bytes_per_sec, 0.0);
+        assert!(deltas.is_empty());
+
+        // Subsequent normal tick computes delta against post-resume baseline
+        let t2 = t1 + Duration::from_secs(1);
+        let (normal_tick, normal_deltas) =
+            calc.update_with_max_gap(vec![reading("eth0", 1_003_000, 502_000, true)], t2, max_gap);
+        assert_eq!(normal_tick.interfaces[0].rx_bytes_per_sec, 2_000.0);
+        assert_eq!(normal_tick.interfaces[0].tx_bytes_per_sec, 1_000.0);
+        assert_eq!(normal_deltas[0].rx_bytes, 2_000);
+        assert_eq!(normal_deltas[0].tx_bytes, 1_000);
     }
 }

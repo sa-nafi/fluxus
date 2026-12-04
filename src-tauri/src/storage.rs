@@ -289,7 +289,11 @@ impl UsageStorage {
     /// Deletes hourly buckets older than `retention_days` relative to `now_secs`.
     ///
     /// Passing `0` keeps all rows and deletes nothing.
-    pub fn prune_older_than_days(&self, retention_days: u32, now_secs: i64) -> anyhow::Result<usize> {
+    pub fn prune_older_than_days(
+        &self,
+        retention_days: u32,
+        now_secs: i64,
+    ) -> anyhow::Result<usize> {
         if retention_days == 0 {
             return Ok(0);
         }
@@ -306,6 +310,17 @@ impl UsageStorage {
             )
             .context("prune old usage_hourly rows")?;
         Ok(deleted)
+    }
+
+    /// Removes all persisted usage rows while leaving schema metadata intact.
+    pub fn clear_usage(&self) -> anyhow::Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("storage mutex poisoned"))?;
+        conn.execute("DELETE FROM usage_hourly", [])
+            .context("clear usage_hourly table")?;
+        Ok(())
     }
 
     fn all_hourly_rows(&self) -> anyhow::Result<Vec<HourlyUsageRow>> {
@@ -341,32 +356,63 @@ impl UsageStorage {
     }
 }
 
+/// Callback invoked when the background writer hits a non-fatal persistence error.
+pub type StorageWarningCallback = Arc<dyn Fn(&str) + Send + Sync>;
+
 enum WriterMsg {
     Record {
         timestamp_secs: i64,
         deltas: Vec<InterfaceDelta>,
     },
     Flush(mpsc::SyncSender<Result<(), String>>),
+    ClearPending(mpsc::SyncSender<Result<(), String>>),
     Shutdown,
 }
 
 /// Non-blocking handle to the dedicated SQLite delta accumulator and flush thread.
-#[derive(Debug)]
 pub struct StorageWriter {
     tx: Mutex<Option<mpsc::Sender<WriterMsg>>>,
     thread: Mutex<Option<JoinHandle<()>>>,
     retention_days: Arc<AtomicU32>,
 }
 
+impl std::fmt::Debug for StorageWriter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StorageWriter")
+            .field(
+                "retention_days",
+                &self.retention_days.load(Ordering::Relaxed),
+            )
+            .finish()
+    }
+}
+
 impl StorageWriter {
     /// Spawns a dedicated background writer thread backed by `storage`.
     pub fn spawn(storage: Arc<UsageStorage>) -> anyhow::Result<Self> {
-        Self::spawn_with_interval(storage, FLUSH_INTERVAL)
+        Self::spawn_with_warning(storage, None)
     }
 
+    /// Spawns a dedicated background writer thread that reports flush errors via `on_warning`.
+    pub fn spawn_with_warning(
+        storage: Arc<UsageStorage>,
+        on_warning: Option<StorageWarningCallback>,
+    ) -> anyhow::Result<Self> {
+        Self::spawn_with_options(storage, FLUSH_INTERVAL, on_warning)
+    }
+
+    #[cfg(test)]
     fn spawn_with_interval(
         storage: Arc<UsageStorage>,
         flush_interval: Duration,
+    ) -> anyhow::Result<Self> {
+        Self::spawn_with_options(storage, flush_interval, None)
+    }
+
+    fn spawn_with_options(
+        storage: Arc<UsageStorage>,
+        flush_interval: Duration,
+        on_warning: Option<StorageWarningCallback>,
     ) -> anyhow::Result<Self> {
         let (tx, rx) = mpsc::channel::<WriterMsg>();
         let retention_days = Arc::new(AtomicU32::new(0));
@@ -374,7 +420,7 @@ impl StorageWriter {
 
         let thread = thread::Builder::new()
             .name("fluxus-storage-writer".to_string())
-            .spawn(move || writer_loop(storage, rx, flush_interval, thread_retention))
+            .spawn(move || writer_loop(storage, rx, flush_interval, thread_retention, on_warning))
             .context("spawn storage writer thread")?;
 
         Ok(Self {
@@ -426,6 +472,26 @@ impl StorageWriter {
             .map_err(|err| anyhow::anyhow!(err))
     }
 
+    /// Discards any unflushed in-memory deltas queued before resetting stored usage data.
+    pub fn clear_pending(&self) -> anyhow::Result<()> {
+        let sender = self
+            .tx
+            .lock()
+            .map_err(|_| anyhow::anyhow!("storage writer mutex poisoned"))?
+            .as_ref()
+            .cloned();
+        let Some(tx) = sender else {
+            return Ok(());
+        };
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        tx.send(WriterMsg::ClearPending(ack_tx))
+            .map_err(|_| anyhow::anyhow!("storage writer thread stopped"))?;
+        ack_rx
+            .recv()
+            .map_err(|_| anyhow::anyhow!("storage writer dropped clear ack"))?
+            .map_err(|err| anyhow::anyhow!(err))
+    }
+
     /// Sets the retention window in days (`None` or `Some(0)` keeps all history).
     pub fn set_retention_days(&self, days: Option<u32>) {
         self.retention_days
@@ -458,9 +524,11 @@ fn writer_loop(
     rx: mpsc::Receiver<WriterMsg>,
     flush_interval: Duration,
     retention_days: Arc<AtomicU32>,
+    on_warning: Option<StorageWarningCallback>,
 ) {
     let mut pending: HashMap<(i64, String), (u64, u64)> = HashMap::new();
     let mut last_flush = Instant::now();
+    let mut last_error: Option<String> = None;
 
     loop {
         let timeout = flush_interval.saturating_sub(last_flush.elapsed());
@@ -471,24 +539,55 @@ fn writer_loop(
             }) => {
                 accumulate_deltas(&mut pending, timestamp_secs, deltas);
                 if last_flush.elapsed() >= flush_interval {
-                    let _ = flush_and_prune(&storage, &mut pending, &retention_days);
+                    let res = flush_and_prune(&storage, &mut pending, &retention_days);
+                    notify_flush_result(&res, &mut last_error, on_warning.as_ref());
                     last_flush = Instant::now();
                 }
             }
             Ok(WriterMsg::Flush(ack)) => {
                 drain_pending_records(&rx, &mut pending);
                 let res = flush_and_prune(&storage, &mut pending, &retention_days);
+                notify_flush_result(&res, &mut last_error, on_warning.as_ref());
                 last_flush = Instant::now();
                 let _ = ack.send(res.map_err(|err| err.to_string()));
             }
+            Ok(WriterMsg::ClearPending(ack)) => {
+                drain_pending_records(&rx, &mut pending);
+                pending.clear();
+                last_flush = Instant::now();
+                let _ = ack.send(Ok(()));
+            }
             Ok(WriterMsg::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
                 drain_pending_records(&rx, &mut pending);
-                let _ = flush_and_prune(&storage, &mut pending, &retention_days);
+                let res = flush_and_prune(&storage, &mut pending, &retention_days);
+                notify_flush_result(&res, &mut last_error, on_warning.as_ref());
                 break;
             }
             Err(RecvTimeoutError::Timeout) => {
-                let _ = flush_and_prune(&storage, &mut pending, &retention_days);
+                let res = flush_and_prune(&storage, &mut pending, &retention_days);
+                notify_flush_result(&res, &mut last_error, on_warning.as_ref());
                 last_flush = Instant::now();
+            }
+        }
+    }
+}
+
+fn notify_flush_result(
+    res: &anyhow::Result<()>,
+    last_error: &mut Option<String>,
+    on_warning: Option<&StorageWarningCallback>,
+) {
+    match res {
+        Ok(()) => {
+            *last_error = None;
+        }
+        Err(err) => {
+            let msg = format!("Failed to persist network usage to SQLite: {err}");
+            if last_error.as_deref() != Some(&msg) {
+                *last_error = Some(msg.clone());
+                if let Some(cb) = on_warning {
+                    cb(&msg);
+                }
             }
         }
     }
@@ -499,12 +598,16 @@ fn drain_pending_records(
     pending: &mut HashMap<(i64, String), (u64, u64)>,
 ) {
     while let Ok(msg) = rx.try_recv() {
-        if let WriterMsg::Record {
-            timestamp_secs,
-            deltas,
-        } = msg
-        {
-            accumulate_deltas(pending, timestamp_secs, deltas);
+        match msg {
+            WriterMsg::Record {
+                timestamp_secs,
+                deltas,
+            } => accumulate_deltas(pending, timestamp_secs, deltas),
+            WriterMsg::ClearPending(ack) => {
+                pending.clear();
+                let _ = ack.send(Ok(()));
+            }
+            WriterMsg::Flush(_) | WriterMsg::Shutdown => {}
         }
     }
 }
@@ -633,7 +736,12 @@ mod tests {
     use super::*;
     use crate::interfaces::{RateCalculator, RawReading};
 
-    fn bucket(bucket_start: i64, iface: &str, rx: u64, tx: u64) -> HashMap<(i64, String), (u64, u64)> {
+    fn bucket(
+        bucket_start: i64,
+        iface: &str,
+        rx: u64,
+        tx: u64,
+    ) -> HashMap<(i64, String), (u64, u64)> {
         let mut map = HashMap::new();
         map.insert((bucket_start, iface.to_string()), (rx, tx));
         map
@@ -706,11 +814,9 @@ mod tests {
     #[test]
     fn rows_split_correctly_across_hour_boundary() {
         let storage = Arc::new(UsageStorage::open_in_memory().expect("in-memory DB"));
-        let writer = StorageWriter::spawn_with_interval(
-            Arc::clone(&storage),
-            Duration::from_secs(60),
-        )
-        .expect("spawn writer");
+        let writer =
+            StorageWriter::spawn_with_interval(Arc::clone(&storage), Duration::from_secs(60))
+                .expect("spawn writer");
 
         writer.record(
             3_599,
@@ -771,7 +877,9 @@ mod tests {
         rows.insert((1_769_886_000, "eth0".to_string()), (200, 20));
         rows.insert((1_769_929_200, "eth0".to_string()), (300, 30));
         rows.insert((1_769_932_800, "eth0".to_string()), (400, 40));
-        storage.flush_buckets(&rows).expect("flush timezone fixtures");
+        storage
+            .flush_buckets(&rows)
+            .expect("flush timezone fixtures");
 
         let from_ms = 1_769_882_400 * 1_000;
         let to_ms = 1_769_932_800 * 1_000;
@@ -856,11 +964,9 @@ mod tests {
     #[test]
     fn kernel_counter_reset_creates_no_spike_or_negative_value() {
         let storage = Arc::new(UsageStorage::open_in_memory().expect("in-memory DB"));
-        let writer = StorageWriter::spawn_with_interval(
-            Arc::clone(&storage),
-            Duration::from_secs(60),
-        )
-        .expect("spawn writer");
+        let writer =
+            StorageWriter::spawn_with_interval(Arc::clone(&storage), Duration::from_secs(60))
+                .expect("spawn writer");
 
         let mut calc = RateCalculator::new();
         let t0 = Instant::now();
@@ -945,11 +1051,9 @@ mod tests {
     #[test]
     fn dropping_writer_flushes_pending_deltas() {
         let storage = Arc::new(UsageStorage::open_in_memory().expect("in-memory DB"));
-        let writer = StorageWriter::spawn_with_interval(
-            Arc::clone(&storage),
-            Duration::from_secs(300),
-        )
-        .expect("spawn writer");
+        let writer =
+            StorageWriter::spawn_with_interval(Arc::clone(&storage), Duration::from_secs(300))
+                .expect("spawn writer");
 
         writer.record(
             7_200,

@@ -1,16 +1,24 @@
 import { useEffect } from "react";
 import type { UnlistenFn } from "@tauri-apps/api/event";
-import { getSnapshot, onNetworkTick } from "@/lib/tauri";
+import {
+  getSettings,
+  getSnapshot,
+  getWarnings,
+  onNetworkTick,
+  onWarning,
+} from "@/lib/tauri";
+import { applyThemePreference } from "@/lib/theme";
 import { useNetworkStore } from "@/store/networkStore";
 
 /**
- * Hydrates the store from the latest backend snapshot and subscribes to live
- * `network://tick` events for the component's lifetime (StrictMode-safe).
+ * Hydrates initial snapshot, settings, and startup warnings, and subscribes to
+ * live `network://tick` and `fluxus://warning` events (StrictMode-safe).
  */
 export function useNetworkFeed(): void {
   useEffect(() => {
     let cancelled = false;
-    let unlisten: UnlistenFn | undefined;
+    let unlistenTick: UnlistenFn | undefined;
+    let unlistenWarning: UnlistenFn | undefined;
 
     void getSnapshot()
       .then((tick) => {
@@ -22,6 +30,29 @@ export function useNetworkFeed(): void {
         console.error("Failed to fetch initial network snapshot:", err);
       });
 
+    void getSettings()
+      .then((settings) => {
+        if (!cancelled) {
+          useNetworkStore.getState().setSettings(settings);
+          applyThemePreference(settings.theme);
+        }
+      })
+      .catch((err: unknown) => {
+        console.error("Failed to load application settings:", err);
+      });
+
+    void getWarnings()
+      .then((warnings) => {
+        if (!cancelled) {
+          for (const warning of warnings) {
+            useNetworkStore.getState().addWarning(warning);
+          }
+        }
+      })
+      .catch((err: unknown) => {
+        console.error("Failed to load startup warnings:", err);
+      });
+
     void onNetworkTick((tick) => {
       if (!cancelled) {
         useNetworkStore.getState().pushTick(tick);
@@ -31,11 +62,27 @@ export function useNetworkFeed(): void {
         if (cancelled) {
           fn();
         } else {
-          unlisten = fn;
+          unlistenTick = fn;
         }
       })
       .catch((err: unknown) => {
         console.error("Failed to subscribe to network ticks:", err);
+      });
+
+    void onWarning((warning) => {
+      if (!cancelled) {
+        useNetworkStore.getState().addWarning(warning);
+      }
+    })
+      .then((fn) => {
+        if (cancelled) {
+          fn();
+        } else {
+          unlistenWarning = fn;
+        }
+      })
+      .catch((err: unknown) => {
+        console.error("Failed to subscribe to backend warnings:", err);
       });
 
     const staleTimer = window.setInterval(() => {
@@ -45,7 +92,8 @@ export function useNetworkFeed(): void {
     return () => {
       cancelled = true;
       window.clearInterval(staleTimer);
-      unlisten?.();
+      unlistenTick?.();
+      unlistenWarning?.();
     };
   }, []);
 }

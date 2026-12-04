@@ -4,10 +4,16 @@ use tauri::State;
 
 use crate::interfaces;
 use crate::models::{
-    DayUsage, ExportFormat, InterfaceUsage, MonthUsage, NetworkTick, TotalUsage,
+    AppSettings, DayUsage, ExportFormat, InterfaceUsage, MonthUsage, NetworkTick, TotalUsage,
+    WarningEvent,
 };
-use crate::sampler::SamplerHandle;
+use crate::sampler::{SamplerHandle, WarningState};
+use crate::settings::SettingsStore;
 use crate::storage::UsageStorage;
+
+/// Managed wrapper around optional SQLite storage so the Live view keeps working if DB init fails.
+#[derive(Debug, Clone)]
+pub struct StorageState(pub Option<Arc<UsageStorage>>);
 
 /// Returns the most recently sampled network tick, or a zeroed tick if none exists yet.
 #[tauri::command]
@@ -38,23 +44,54 @@ pub fn set_sample_interval(ms: u64, state: State<'_, SamplerHandle>) -> Result<(
     state.set_interval_ms(ms)
 }
 
+/// Returns any non-fatal backend warnings recorded since startup.
+#[tauri::command]
+pub fn get_warnings(state: State<'_, Arc<WarningState>>) -> Vec<WarningEvent> {
+    state.list()
+}
+
+/// Returns persisted application settings.
+#[tauri::command]
+pub fn get_settings(state: State<'_, Arc<SettingsStore>>) -> Result<AppSettings, String> {
+    state.get().map_err(|err| err.to_string())
+}
+
+/// Updates and persists application settings, immediately applying any sample interval change.
+#[tauri::command]
+pub async fn update_settings(
+    settings: AppSettings,
+    sampler: State<'_, SamplerHandle>,
+    store: State<'_, Arc<SettingsStore>>,
+) -> Result<AppSettings, String> {
+    let store = Arc::clone(&*store);
+    let saved = tokio::task::spawn_blocking(move || store.update(settings))
+        .await
+        .map_err(|err| format!("settings update task failed: {err}"))?
+        .map_err(|err| err.to_string())?;
+
+    sampler.set_interval_ms(saved.sample_interval_ms)?;
+    Ok(saved)
+}
+
 async fn run_storage_query<T, F>(
     sampler: State<'_, SamplerHandle>,
-    storage: State<'_, Arc<UsageStorage>>,
+    storage: State<'_, StorageState>,
     query_fn: F,
 ) -> Result<T, String>
 where
     T: Send + 'static,
     F: FnOnce(&UsageStorage) -> anyhow::Result<T> + Send + 'static,
 {
+    let db = storage.0.clone().ok_or_else(|| {
+        "Persistent storage is unavailable (running in live-only mode)".to_string()
+    })?;
     let writer = sampler.storage_writer();
-    let storage = Arc::clone(&*storage);
 
     tokio::task::spawn_blocking(move || {
         if let Some(writer) = writer {
             writer.flush().map_err(|err| err.to_string())?;
         }
-        query_fn(&storage).map_err(|err| err.to_string())
+        query_fn(&db).map_err(|err| err.to_string())
     })
     .await
     .map_err(|err| format!("storage query task failed: {err}"))?
@@ -64,7 +101,7 @@ where
 #[tauri::command]
 pub async fn get_total_usage(
     sampler: State<'_, SamplerHandle>,
-    storage: State<'_, Arc<UsageStorage>>,
+    storage: State<'_, StorageState>,
 ) -> Result<TotalUsage, String> {
     run_storage_query(sampler, storage, |db| db.total_usage()).await
 }
@@ -76,7 +113,7 @@ pub async fn get_usage_by_day(
     to_ms: i64,
     tz_offset_minutes: i32,
     sampler: State<'_, SamplerHandle>,
-    storage: State<'_, Arc<UsageStorage>>,
+    storage: State<'_, StorageState>,
 ) -> Result<Vec<DayUsage>, String> {
     run_storage_query(sampler, storage, move |db| {
         db.usage_by_day(from_ms, to_ms, tz_offset_minutes)
@@ -91,7 +128,7 @@ pub async fn get_usage_by_month(
     to_ms: i64,
     tz_offset_minutes: i32,
     sampler: State<'_, SamplerHandle>,
-    storage: State<'_, Arc<UsageStorage>>,
+    storage: State<'_, StorageState>,
 ) -> Result<Vec<MonthUsage>, String> {
     run_storage_query(sampler, storage, move |db| {
         db.usage_by_month(from_ms, to_ms, tz_offset_minutes)
@@ -105,7 +142,7 @@ pub async fn get_usage_by_interface(
     from_ms: i64,
     to_ms: i64,
     sampler: State<'_, SamplerHandle>,
-    storage: State<'_, Arc<UsageStorage>>,
+    storage: State<'_, StorageState>,
 ) -> Result<Vec<InterfaceUsage>, String> {
     run_storage_query(sampler, storage, move |db| {
         db.usage_by_interface(from_ms, to_ms)
@@ -118,7 +155,7 @@ pub async fn get_usage_by_interface(
 pub async fn export_usage(
     format: ExportFormat,
     sampler: State<'_, SamplerHandle>,
-    storage: State<'_, Arc<UsageStorage>>,
+    storage: State<'_, StorageState>,
 ) -> Result<String, String> {
     run_storage_query(sampler, storage, move |db| db.export_usage(format)).await
 }
@@ -129,11 +166,32 @@ pub async fn write_export_file(
     path: String,
     format: ExportFormat,
     sampler: State<'_, SamplerHandle>,
-    storage: State<'_, Arc<UsageStorage>>,
+    storage: State<'_, StorageState>,
 ) -> Result<(), String> {
     let contents = run_storage_query(sampler, storage, move |db| db.export_usage(format)).await?;
     tokio::task::spawn_blocking(move || std::fs::write(&path, contents))
         .await
         .map_err(|err| format!("export write task failed: {err}"))?
         .map_err(|err| format!("failed to write export file: {err}"))
+}
+
+/// Clears all persisted usage history and discards unflushed in-memory deltas.
+#[tauri::command]
+pub async fn reset_usage_data(
+    sampler: State<'_, SamplerHandle>,
+    storage: State<'_, StorageState>,
+) -> Result<(), String> {
+    let db = storage.0.clone().ok_or_else(|| {
+        "Persistent storage is unavailable (running in live-only mode)".to_string()
+    })?;
+    let writer = sampler.storage_writer();
+
+    tokio::task::spawn_blocking(move || {
+        if let Some(writer) = writer {
+            writer.clear_pending().map_err(|err| err.to_string())?;
+        }
+        db.clear_usage().map_err(|err| err.to_string())
+    })
+    .await
+    .map_err(|err| format!("reset usage task failed: {err}"))?
 }

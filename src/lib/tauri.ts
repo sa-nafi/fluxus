@@ -1,15 +1,19 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { save } from "@tauri-apps/plugin-dialog";
+import type { AppSettings } from "@/types/generated/AppSettings";
 import type { DayUsage } from "@/types/generated/DayUsage";
 import type { ExportFormat } from "@/types/generated/ExportFormat";
 import type { InterfaceUsage } from "@/types/generated/InterfaceUsage";
 import type { MonthUsage } from "@/types/generated/MonthUsage";
 import type { NetworkTick } from "@/types/generated/NetworkTick";
 import type { TotalUsage } from "@/types/generated/TotalUsage";
+import type { WarningEvent } from "@/types/generated/WarningEvent";
 
 /** Tauri event emitted once per sampler tick. */
 export const NETWORK_TICK_EVENT = "network://tick";
+/** Tauri event emitted for non-fatal backend warnings. */
+export const WARNING_EVENT = "fluxus://warning";
 
 /** Returns the most recent network tick, or a zeroed tick if none has been sampled yet. */
 export function getSnapshot(): Promise<NetworkTick> {
@@ -31,6 +35,33 @@ export function onNetworkTick(
   cb: (tick: NetworkTick) => void,
 ): Promise<UnlistenFn> {
   return listen<NetworkTick>(NETWORK_TICK_EVENT, (event) => cb(event.payload));
+}
+
+/** Returns non-fatal backend warnings recorded since startup. */
+export function getWarnings(): Promise<WarningEvent[]> {
+  return invoke<WarningEvent[]>("get_warnings");
+}
+
+/** Subscribes to live `fluxus://warning` events and returns an unlisten function. */
+export function onWarning(
+  cb: (warning: WarningEvent) => void,
+): Promise<UnlistenFn> {
+  return listen<WarningEvent>(WARNING_EVENT, (event) => cb(event.payload));
+}
+
+/** Returns persisted application settings. */
+export function getSettings(): Promise<AppSettings> {
+  return invoke<AppSettings>("get_settings");
+}
+
+/** Saves and applies updated application settings. */
+export function updateSettings(settings: AppSettings): Promise<AppSettings> {
+  return invoke<AppSettings>("update_settings", { settings });
+}
+
+/** Clears all persisted usage history and unflushed in-memory deltas. */
+export function resetUsageData(): Promise<void> {
+  return invoke<void>("reset_usage_data");
 }
 
 /** Returns all-time persisted receive and transmit byte totals. */

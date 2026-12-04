@@ -2,7 +2,9 @@ import { useState } from "react";
 import { Dashboard } from "@/components/Dashboard";
 import { HistoryView } from "@/components/history/HistoryView";
 import { InterfaceSelect } from "@/components/InterfaceSelect";
+import { SettingsDialog } from "@/components/SettingsDialog";
 import { StatusBadge } from "@/components/StatusBadge";
+import { WarningToaster } from "@/components/WarningToaster";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useNetworkFeed } from "@/hooks/useNetworkFeed";
 
@@ -35,6 +37,7 @@ function App() {
               <TabsTrigger value="history">History</TabsTrigger>
             </TabsList>
             {activeTab === "live" && <InterfaceSelect />}
+            <SettingsDialog />
           </div>
         </div>
       </header>
@@ -51,6 +54,8 @@ function App() {
           <HistoryView isActive={activeTab === "history"} />
         </TabsContent>
       </main>
+
+      <WarningToaster />
     </Tabs>
   );
 }

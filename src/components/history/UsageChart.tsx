@@ -47,15 +47,14 @@ function getBarTheme(): BarThemeColors {
   };
 }
 
-const patternCache = new Map<string, CanvasPattern>();
-
-function getHatchedFill(
+function createHatchedFill(
   ctx: CanvasRenderingContext2D,
   strokeColor: string,
   baseFill: string,
+  cache: Map<string, CanvasPattern>,
 ): CanvasPattern | string {
   const cacheKey = `${strokeColor}|${baseFill}`;
-  const cached = patternCache.get(cacheKey);
+  const cached = cache.get(cacheKey);
   if (cached) {
     return cached;
   }
@@ -84,7 +83,7 @@ function getHatchedFill(
     return baseFill;
   }
 
-  patternCache.set(cacheKey, pattern);
+  cache.set(cacheKey, pattern);
   return pattern;
 }
 
@@ -134,6 +133,7 @@ export function UsageChart() {
     }
 
     const initialWidth = Math.max(container.clientWidth, 320);
+    const patternCache = new Map<string, CanvasPattern>();
 
     const opts: uPlot.Options = {
       width: initialWidth,
@@ -209,7 +209,12 @@ export function UsageChart() {
           stroke: () => getBarTheme().txStroke,
           fill: (u) => {
             const theme = getBarTheme();
-            return getHatchedFill(u.ctx, theme.txStroke, theme.txFill);
+            return createHatchedFill(
+              u.ctx,
+              theme.txStroke,
+              theme.txFill,
+              patternCache,
+            );
           },
           points: { show: false },
         },
@@ -277,6 +282,7 @@ export function UsageChart() {
     return () => {
       resizeObserver.disconnect();
       themeObserver.disconnect();
+      patternCache.clear();
       chart.destroy();
       chartRef.current = null;
     };

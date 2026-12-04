@@ -1,13 +1,16 @@
 import { create } from "zustand";
+import type { AppSettings } from "@/types/generated/AppSettings";
 import type { InterfaceSample } from "@/types/generated/InterfaceSample";
 import type { NetworkTick } from "@/types/generated/NetworkTick";
+import type { WarningEvent } from "@/types/generated/WarningEvent";
 
 /** Maximum number of 1 Hz samples retained per series (2 minutes). */
 export const MAX_SAMPLES = 120;
-/** Elapsed time without a tick before connection status becomes `"stale"`. */
+/** Minimum elapsed time without a tick before connection status becomes `"stale"`. */
 export const STALE_THRESHOLD_MS = 3_000;
 /** Key representing the non-loopback aggregate series. */
 export const ALL_INTERFACES_KEY = "all";
+const MAX_WARNINGS = 10;
 
 export type ConnectionStatus = "connecting" | "live" | "stale";
 
@@ -45,9 +48,14 @@ export interface NetworkState {
   previousTotals: Record<string, CounterCheckpoint>;
   status: ConnectionStatus;
   lastTickAtMs: number | null;
+  settings: AppSettings;
+  warnings: WarningEvent[];
   pushTick: (tick: NetworkTick, receivedAtMs?: number) => void;
   selectInterface: (name: string) => void;
   markStaleIfNeeded: (nowMs?: number) => void;
+  setSettings: (settings: AppSettings) => void;
+  addWarning: (warning: WarningEvent) => void;
+  dismissWarning: (index: number) => void;
   reset: () => void;
 }
 
@@ -57,6 +65,10 @@ const ZERO_STATS: CurrentStats = {
   txBytesPerSec: 0,
   sessionRx: 0,
   sessionTx: 0,
+};
+const DEFAULT_SETTINGS: AppSettings = {
+  sampleIntervalMs: 1_000,
+  theme: "system",
 };
 
 function appendSample(
@@ -120,6 +132,8 @@ const INITIAL_STATE = {
   previousTotals: {} as Record<string, CounterCheckpoint>,
   status: "connecting" as ConnectionStatus,
   lastTickAtMs: null as number | null,
+  settings: DEFAULT_SETTINGS,
+  warnings: [] as WarningEvent[],
 };
 
 export const useNetworkStore = create<NetworkState>()((set) => ({
@@ -198,15 +212,43 @@ export const useNetworkStore = create<NetworkState>()((set) => ({
 
   markStaleIfNeeded: (nowMs = Date.now()) =>
     set((state) => {
+      const threshold = Math.max(
+        STALE_THRESHOLD_MS,
+        state.settings.sampleIntervalMs * 2,
+      );
       if (
         state.status !== "live" ||
         state.lastTickAtMs === null ||
-        nowMs - state.lastTickAtMs <= STALE_THRESHOLD_MS
+        nowMs - state.lastTickAtMs <= threshold
       ) {
         return state;
       }
       return { status: "stale" };
     }),
+
+  setSettings: (settings) => set({ settings }),
+
+  addWarning: (warning) =>
+    set((state) => {
+      const exists = state.warnings.some(
+        (w) => w.code === warning.code && w.message === warning.message,
+      );
+      if (exists) {
+        return state;
+      }
+      const next = [...state.warnings, warning];
+      return {
+        warnings:
+          next.length > MAX_WARNINGS
+            ? next.slice(next.length - MAX_WARNINGS)
+            : next,
+      };
+    }),
+
+  dismissWarning: (index) =>
+    set((state) => ({
+      warnings: state.warnings.filter((_, i) => i !== index),
+    })),
 
   reset: () => set({ ...INITIAL_STATE }),
 }));

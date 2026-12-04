@@ -156,6 +156,55 @@ pub enum ExportFormat {
     Json,
 }
 
+/// Non-fatal backend warning surfaced to the frontend via `"fluxus://warning"`.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(rename_all = "camelCase")]
+pub struct WarningEvent {
+    /// Machine-readable warning identifier (e.g., `"STORAGE_UNAVAILABLE"`).
+    pub code: String,
+    /// Human-readable description of the non-fatal condition.
+    pub message: String,
+    /// Unix epoch timestamp in milliseconds when the warning occurred.
+    #[ts(type = "number")]
+    pub timestamp_ms: u64,
+}
+
+/// Theme preference persisted in application settings.
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(rename_all = "lowercase")]
+pub enum ThemePreference {
+    /// Follow the operating system's light/dark preference.
+    #[default]
+    System,
+    /// Force light theme.
+    Light,
+    /// Force dark theme.
+    Dark,
+}
+
+/// User-configurable application settings persisted in `settings.json`.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(rename_all = "camelCase")]
+pub struct AppSettings {
+    /// Sampler polling interval in milliseconds (clamped to `250..=10_000`).
+    #[ts(type = "number")]
+    pub sample_interval_ms: u64,
+    /// Active UI theme preference.
+    pub theme: ThemePreference,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            sample_interval_ms: 1_000,
+            theme: ThemePreference::System,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -175,5 +224,8 @@ mod tests {
         InterfaceUsage::export_all(&cfg).expect("export InterfaceUsage bindings");
         HourlyUsageRow::export_all(&cfg).expect("export HourlyUsageRow bindings");
         ExportFormat::export_all(&cfg).expect("export ExportFormat bindings");
+        WarningEvent::export_all(&cfg).expect("export WarningEvent bindings");
+        ThemePreference::export_all(&cfg).expect("export ThemePreference bindings");
+        AppSettings::export_all(&cfg).expect("export AppSettings bindings");
     }
 }
