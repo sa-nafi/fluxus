@@ -1,0 +1,42 @@
+# Changelog
+
+All notable changes to Fluxus are documented in this file.
+
+## [0.2.0] - 2026-12-05
+
+### Added
+
+- **Kernel TCP Socket Collector (`sockdiag.rs`)**: Zero-dependency `NETLINK_SOCK_DIAG` collector reusing a single netlink socket and 64 KiB buffer across ticks, parsing IPv4/IPv6 `tcp_info` byte counters (`tcpi_bytes_acked`, `tcpi_bytes_received`), retrying on `ENOBUFS`, and skipping `LISTEN` sockets cleanly.
+- **Process Attribution & Identity (`procmap.rs`, `app_identity.rs`)**: Unprivileged `/proc/<pid>/{fd,stat,exe,cmdline}` mapper keyed by `(pid, start_time)` with rate-limited rescans (`2s` unknown-inode cooldown, `30s` safety-net full scan), interpreter script separation, background `.desktop` indexing for friendly app names, and security-hardened `get_app_icon` data-URI resolution (canonicalized icon-theme/pixmap paths, 512 KiB size cap, PNG/SVG allowlist).
+- **Per-App Engine & Events (`per_app.rs`, `sampler.rs`, `commands.rs`)**: Pure zero-I/O aggregation engine tracking sockets by kernel 64-bit cookie (`INET_DIAG_NOCOOKIE` fallback to inode), `> 5×` suspend/resume gap re-baselining, bounded session retention, `"network://apps"` live events, and `"SOCK_DIAG_UNAVAILABLE"` non-fatal graceful degradation.
+- **SQLite Persistence v2 (`storage.rs`)**: Non-destructive `schema_version = 2` migration adding `apps` and `app_usage_hourly`, single-transaction batched flushing alongside interface deltas, `top_apps`, `apps_range_total`, `app_usage_by_day`, `app_total_usage`, retention cleanup of orphaned `apps` rows, reset integration, and scoped `export_usage` / `write_export_file` (`"interfaces" | "apps"`).
+- **Live Apps & Per-App History UI**:
+  - Top-level **Apps** tab with stacked 2-minute `uPlot` chart (`<TopAppsChart />`), `@tanstack/react-table` v9 `<AppsTable />` (hover/expand/pause row-order freeze, 3-second smoothing, inline SVG sparklines, expandable PID/path/all-time details, pinned `"Other / unattributed"` footer), dismissible limitations banner persisted in `settings.json`, and deduplicated `<AppIcon />`.
+  - Extended **History** view with **Interfaces | Apps** sub-switch, range selectors (`Today`, `This month`, `7d`, `30d`, `12m`), `<TopAppsList />` with attributed-vs-interface summary, `<AppDetail />` modal sharing reusable `<UsageBarChart />`, stale-response-safe `historyStore`, and `"Per-app usage (CSV/JSON)"` exports.
+- **Hardening, Benchmarks & Docs**: Added `per_app_integration` (multi-tick persistence + 1,800-tick churn soak + 100/1,000/5,000 socket benchmark), `scripts/socket_load.py`, `docs/per-app-design.md`, and `docs/validation.md`. Measured `1,020` live sockets at `11.66 ms` hot per-tick cost (`6.64 ms` dump + `5.00 ms` hot resolve/engine).
+
+### Remaining Limitations & Phase 3 Recommendations
+
+- **Host-wide per-app attribution**: Per-app stats currently aggregate across all non-loopback interfaces; for Phase 3, map socket local IP addresses to network interfaces via netlink `RTM_GETADDR` (`netif`/sysfs) to support per-interface app filtering.
+- **TCP-only coverage (UDP/QUIC in _Other_)**: `NETLINK_SOCK_DIAG` lacks per-socket UDP byte counters on standard kernels; for Phase 3/Stretch, consider an optional unprivileged/helper `AF_PACKET` or eBPF socket-filter collector for UDP/QUIC flows.
+- **Other users' processes grouped by UID**: Unprivileged `/proc/<pid>/fd` reads fail with `EACCES` on root/system-owned sockets; an optional minimal helper service with `CAP_DAC_READ_SEARCH` / `CAP_NET_ADMIN` can resolve those PIDs in Phase 3 without elevating the GUI process.
+- **Live interactive desktop checks**: While Rust/Vitest suites, host socket benchmarks (`100`–`5,000` sockets), and a 1,800-tick churn soak passed locally, an interactive `curl` + `nethogs` + YouTube QUIC browser session and `.deb`/`.AppImage` packaging remain for desktop verification.
+
+---
+
+## [0.1.0] - 2026-12-05
+
+### Added
+
+- **Live Interface Monitor**: `/proc/net/dev` and `/sys/class/net` collector with real-elapsed-time `RateCalculator`, `"lo"` exclusion from aggregates, backward-counter re-baselining, and suspend/resume gap (`> 5x` interval) spike protection.
+- **1 Hz Event Pipeline & Typed IPC**: Tokio background sampler emitting `"network://tick"` events, `ts-rs` generated TypeScript types, and typed wrappers in `src/lib/tauri.ts`.
+- **Live Dashboard**: Zustand ring-buffer store (`120` samples), strict-mode-safe `useNetworkFeed`, download/upload speed cards with kernel-diffed session totals, and low-rerender `uPlot` rolling 2-minute chart.
+- **Persistent Usage History**: SQLite (`rusqlite` bundled, WAL mode, versioned migrations) receiving non-loopback per-tick deltas via a dedicated writer thread (10s periodic + exit flush), local-offset day/month queries, retention pruning hook, History tab with summary cards, grouped `uPlot` bar chart, per-interface breakdown, and native save-dialog CSV/JSON export.
+- **Hardening, Settings & CI**: Non-fatal DB fallback with `"fluxus://warning"` toast notifications, persisted Settings dialog (0.5s / 1s / 2s interval, System / Light / Dark theme, confirmed usage reset), Rust integration tests, Vitest + React Testing Library suite, and GitHub Actions CI.
+
+### Known Limitations (Carrying into Phase 2)
+
+- **Aggregate & per-interface only**: Per-application bandwidth attribution (`sock_diag` / `/proc/<pid>/fd` mapping) is not yet implemented.
+- **Fixed timezone offset grouping**: Day/month history queries use a fixed `tzOffsetMinutes` passed from the frontend rather than historical IANA DST rules.
+- **No distribution packaging**: `.deb` / `.AppImage` bundling and system tray minimization are deferred beyond Phase 1.
+- **Manual soak & remote CI**: Only short local runs have been verified here; full 30-minute soak observation and remote GitHub Actions execution happen on your machine/repository.

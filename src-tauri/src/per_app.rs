@@ -1,0 +1,1213 @@
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crate::app_identity::{AppIdentity, AppIdentityResolver, DesktopIndexStore, FallbackIdentity};
+use crate::models::{AggregateSample, AppSample, AppsTick, CollectionStats, OtherTraffic};
+use crate::procmap::{PidKey, ProcMap};
+use crate::sockdiag::{SocketStat, is_loopback};
+
+const INET_DIAG_NOCOOKIE: u64 = u64::MAX;
+const DEFAULT_MAX_APPS: usize = 100;
+const DEFAULT_MAX_SESSION_APPS: usize = 2_000;
+
+/// Per-tick byte delta computed for a single application or UID fallback group.
+///
+/// Kept for per-app persistence in sub-phase 2.4.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppDelta {
+    /// Application identifier (`exe_path`, `"script:<path>"`, `"comm:<name>"`, or `"uid:<n>"`).
+    pub app_id: String,
+    /// Human-readable display name.
+    pub name: String,
+    /// Canonical executable path when process attribution succeeded.
+    pub exe_path: Option<String>,
+    /// Received payload byte delta during this sampling interval.
+    pub rx_delta: u64,
+    /// Transmitted acknowledged payload byte delta during this sampling interval.
+    pub tx_delta: u64,
+}
+
+/// Configuration for [`PerAppEngine`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PerAppConfig {
+    /// Whether loopback-only sockets (`127.0.0.0/8`, `::1`, `::ffff:127.x`) are excluded.
+    pub exclude_loopback: bool,
+    /// Maximum number of apps retained in each emitted tick before applying the stable-session cutoff (`100`).
+    pub max_apps: usize,
+    /// Soft cap on session-retained apps (excess vanished apps with lowest totals are evicted).
+    pub max_session_apps: usize,
+}
+
+impl Default for PerAppConfig {
+    fn default() -> Self {
+        Self {
+            exclude_loopback: true,
+            max_apps: DEFAULT_MAX_APPS,
+            max_session_apps: DEFAULT_MAX_SESSION_APPS,
+        }
+    }
+}
+
+/// Abstraction over socket inode-to-PID and process/UID identity resolution.
+///
+/// Decouples [`PerAppEngine`] from filesystem I/O so unit tests can pass an in-memory
+/// fake resolver.
+pub trait SocketResolver {
+    /// Maps live socket inodes to their owning [`PidKey`]s.
+    fn resolve_inodes(&mut self, inodes: &HashSet<u32>) -> HashMap<u32, PidKey>;
+
+    /// Resolves a live process [`PidKey`] to an [`AppIdentity`].
+    fn resolve_pid(&mut self, key: PidKey) -> Option<AppIdentity>;
+
+    /// Evicts cached process identities not present in `live_pids`.
+    fn retain_pids(&mut self, live_pids: &HashSet<PidKey>);
+
+    /// Resolves an unattributable socket `uid` to a [`FallbackIdentity`].
+    fn resolve_uid(&mut self, uid: u32) -> FallbackIdentity;
+}
+
+/// Production [`SocketResolver`] combining [`ProcMap`] and [`AppIdentityResolver`].
+#[derive(Debug, Default)]
+pub struct ProcAppResolver {
+    /// Socket inode -> `(pid, start_time)` scanner/cache.
+    pub proc_map: ProcMap,
+    /// Process identity and `/etc/passwd` UID fallback resolver.
+    pub identity: AppIdentityResolver,
+}
+
+impl ProcAppResolver {
+    /// Creates a [`ProcAppResolver`] backed by `/proc` and `/etc/passwd`.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates a [`ProcAppResolver`] sharing an existing [`DesktopIndexStore`].
+    pub fn with_desktop_index(desktop_index: std::sync::Arc<DesktopIndexStore>) -> Self {
+        Self {
+            proc_map: ProcMap::new(),
+            identity: AppIdentityResolver::with_desktop_index(desktop_index),
+        }
+    }
+}
+
+impl SocketResolver for ProcAppResolver {
+    fn resolve_inodes(&mut self, inodes: &HashSet<u32>) -> HashMap<u32, PidKey> {
+        self.proc_map.resolve(inodes)
+    }
+
+    fn resolve_pid(&mut self, key: PidKey) -> Option<AppIdentity> {
+        self.identity.resolve_pid(key)
+    }
+
+    fn retain_pids(&mut self, live_pids: &HashSet<PidKey>) {
+        self.identity.retain_pids(live_pids);
+    }
+
+    fn resolve_uid(&mut self, uid: u32) -> FallbackIdentity {
+        self.identity.resolve_uid(uid)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum SocketKey {
+    Cookie(u64),
+    Inode(u32),
+}
+
+impl SocketKey {
+    fn from_stat(stat: &SocketStat) -> Option<Self> {
+        // Identify sockets by kernel cookie first (ports are reused); fall back to inode
+        // only when INET_DIAG_NOCOOKIE (u64::MAX) is returned.
+        if stat.cookie != INET_DIAG_NOCOOKIE {
+            Some(Self::Cookie(stat.cookie))
+        } else if stat.inode != 0 {
+            Some(Self::Inode(stat.inode))
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SocketCounters {
+    rx_bytes: u64,
+    tx_bytes: u64,
+}
+
+#[derive(Debug, Clone)]
+struct AppSessionState {
+    name: String,
+    exe_path: Option<String>,
+    attributed: bool,
+    session_rx: u64,
+    session_tx: u64,
+}
+
+#[derive(Debug)]
+struct TickAppAccum {
+    name: String,
+    exe_path: Option<String>,
+    attributed: bool,
+    rx_delta: u64,
+    tx_delta: u64,
+    connection_count: u32,
+    pids: BTreeSet<u32>,
+}
+
+enum ResolvedGroup {
+    Process(AppIdentity),
+    Fallback(FallbackIdentity),
+}
+
+impl ResolvedGroup {
+    fn into_parts(self) -> (String, String, Option<String>, bool) {
+        match self {
+            Self::Process(identity) => (
+                identity.app_id,
+                identity.name,
+                identity
+                    .exe_path
+                    .map(|path| path.to_string_lossy().into_owned()),
+                true,
+            ),
+            Self::Fallback(fallback) => (fallback.app_id, fallback.name, None, fallback.attributed),
+        }
+    }
+}
+
+/// Pure, zero-I/O per-application TCP bandwidth aggregator.
+#[derive(Debug, Default)]
+pub struct PerAppEngine {
+    config: PerAppConfig,
+    previous_sockets: HashMap<SocketKey, SocketCounters>,
+    apps: HashMap<String, AppSessionState>,
+    last_tick: Option<Instant>,
+}
+
+impl PerAppEngine {
+    /// Creates a [`PerAppEngine`] with default configuration (`exclude_loopback: true`, `max_apps: 100`).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates a [`PerAppEngine`] with explicit [`PerAppConfig`].
+    pub fn with_config(config: PerAppConfig) -> Self {
+        Self {
+            config,
+            ..Self::default()
+        }
+    }
+
+    /// Returns the active engine configuration.
+    pub fn config(&self) -> PerAppConfig {
+        self.config
+    }
+
+    /// Updates whether loopback-only TCP sockets are excluded.
+    pub fn set_exclude_loopback(&mut self, exclude: bool) {
+        self.config.exclude_loopback = exclude;
+    }
+
+    /// Returns whether loopback-only TCP sockets are currently excluded.
+    pub fn exclude_loopback(&self) -> bool {
+        self.config.exclude_loopback
+    }
+
+    /// Returns the number of live socket baselines currently retained in memory.
+    pub fn tracked_socket_count(&self) -> usize {
+        self.previous_sockets.len()
+    }
+
+    /// Returns the number of session apps currently retained in memory.
+    pub fn session_app_count(&self) -> usize {
+        self.apps.len()
+    }
+
+    /// Computes a per-app [`AppsTick`] and per-app byte deltas from a raw socket snapshot.
+    ///
+    /// Note on short-lived sockets: any socket cookie/inode absent from `sockets` is removed
+    /// from internal tracking immediately, so payload bytes transferred between its previous
+    /// poll and socket closure cannot be observed or attributed.
+    pub fn update(
+        &mut self,
+        sockets: Vec<SocketStat>,
+        resolver: &mut impl SocketResolver,
+        iface_total: AggregateSample,
+        now: Instant,
+    ) -> (AppsTick, Vec<AppDelta>) {
+        self.update_with_max_gap(sockets, resolver, iface_total, now, None)
+    }
+
+    /// Computes a per-app [`AppsTick`] and deltas while re-baselining socket counters if
+    /// elapsed time since the previous tick exceeds `max_gap` (preventing spikes after suspend/resume).
+    pub fn update_with_max_gap(
+        &mut self,
+        sockets: Vec<SocketStat>,
+        resolver: &mut impl SocketResolver,
+        iface_total: AggregateSample,
+        now: Instant,
+        max_gap: Option<Duration>,
+    ) -> (AppsTick, Vec<AppDelta>) {
+        let elapsed = self
+            .last_tick
+            .map(|prev| now.saturating_duration_since(prev));
+        let gap_exceeded = matches!((elapsed, max_gap), (Some(e), Some(limit)) if e > limit);
+        if gap_exceeded {
+            tracing::info!(
+                elapsed_ms = elapsed.map(|d| d.as_millis()).unwrap_or(0),
+                "per-app sampling gap exceeded threshold; re-baselining sockets to prevent spike"
+            );
+        }
+
+        let elapsed_secs = if gap_exceeded {
+            0.0
+        } else {
+            elapsed.map(|d| d.as_secs_f64()).unwrap_or(0.0)
+        };
+        let is_baseline_tick = self.last_tick.is_none() || gap_exceeded;
+
+        let filtered: Vec<SocketStat> = sockets
+            .into_iter()
+            .filter(|stat| !(self.config.exclude_loopback && is_loopback(stat)))
+            .collect();
+
+        let inodes: HashSet<u32> = filtered
+            .iter()
+            .filter_map(|stat| (stat.inode != 0).then_some(stat.inode))
+            .collect();
+        let inode_to_pid = resolver.resolve_inodes(&inodes);
+        let live_pids: HashSet<PidKey> = inode_to_pid.values().copied().collect();
+
+        let mut next_previous = HashMap::with_capacity(filtered.len());
+        let mut tick_apps: HashMap<String, TickAppAccum> = HashMap::new();
+        let mut sockets_seen: u32 = 0;
+        let mut sockets_attributed: u32 = 0;
+
+        for stat in filtered {
+            let key = SocketKey::from_stat(&stat);
+            if let Some(socket_key) = key
+                && next_previous.contains_key(&socket_key)
+            {
+                // Ignore duplicate socket entries within the same netlink dump.
+                continue;
+            }
+
+            sockets_seen = sockets_seen.saturating_add(1);
+
+            let (rx_delta, tx_delta) = match key {
+                Some(socket_key) => {
+                    next_previous.insert(
+                        socket_key,
+                        SocketCounters {
+                            rx_bytes: stat.bytes_received,
+                            tx_bytes: stat.bytes_sent_acked,
+                        },
+                    );
+                    if is_baseline_tick {
+                        (0, 0)
+                    } else if let Some(prev) = self.previous_sockets.get(&socket_key) {
+                        (
+                            stat.bytes_received.saturating_sub(prev.rx_bytes),
+                            stat.bytes_sent_acked.saturating_sub(prev.tx_bytes),
+                        )
+                    } else {
+                        // Socket born after polling started: attribute its full initial counters.
+                        (stat.bytes_received, stat.bytes_sent_acked)
+                    }
+                }
+                None => (0, 0),
+            };
+
+            let (resolved, resolved_pid) = if stat.inode != 0
+                && let Some(&pid_key) = inode_to_pid.get(&stat.inode)
+                && let Some(identity) = resolver.resolve_pid(pid_key)
+            {
+                sockets_attributed = sockets_attributed.saturating_add(1);
+                (ResolvedGroup::Process(identity), Some(pid_key.pid))
+            } else {
+                (
+                    ResolvedGroup::Fallback(resolver.resolve_uid(stat.uid)),
+                    None,
+                )
+            };
+
+            let (app_id, name, exe_path, attributed) = resolved.into_parts();
+            tick_apps
+                .entry(app_id)
+                .and_modify(|entry| {
+                    entry.rx_delta = entry.rx_delta.saturating_add(rx_delta);
+                    entry.tx_delta = entry.tx_delta.saturating_add(tx_delta);
+                    entry.connection_count = entry.connection_count.saturating_add(1);
+                    if let Some(pid) = resolved_pid {
+                        entry.pids.insert(pid);
+                    }
+                    if attributed && !entry.attributed {
+                        entry.attributed = true;
+                        entry.name = name.clone();
+                        entry.exe_path = exe_path.clone();
+                    }
+                })
+                .or_insert_with(|| {
+                    let mut pids = BTreeSet::new();
+                    if let Some(pid) = resolved_pid {
+                        pids.insert(pid);
+                    }
+                    TickAppAccum {
+                        name,
+                        exe_path,
+                        attributed,
+                        rx_delta,
+                        tx_delta,
+                        connection_count: 1,
+                        pids,
+                    }
+                });
+        }
+
+        resolver.retain_pids(&live_pids);
+
+        // Update session totals for active apps and retain vanished apps with 0 rate / 0 connections.
+        let mut deltas = Vec::new();
+        for (app_id, accum) in &tick_apps {
+            if accum.rx_delta > 0 || accum.tx_delta > 0 {
+                deltas.push(AppDelta {
+                    app_id: app_id.clone(),
+                    name: accum.name.clone(),
+                    exe_path: accum.exe_path.clone(),
+                    rx_delta: accum.rx_delta,
+                    tx_delta: accum.tx_delta,
+                });
+            }
+
+            self.apps
+                .entry(app_id.clone())
+                .and_modify(|session| {
+                    session.name = accum.name.clone();
+                    session.exe_path = accum.exe_path.clone();
+                    session.attributed = accum.attributed;
+                    session.session_rx = session.session_rx.saturating_add(accum.rx_delta);
+                    session.session_tx = session.session_tx.saturating_add(accum.tx_delta);
+                })
+                .or_insert(AppSessionState {
+                    name: accum.name.clone(),
+                    exe_path: accum.exe_path.clone(),
+                    attributed: accum.attributed,
+                    session_rx: accum.rx_delta,
+                    session_tx: accum.tx_delta,
+                });
+        }
+
+        // Evict vanished inactive apps with smallest session totals if `self.apps` exceeds cap.
+        if self.config.max_session_apps > 0 && self.apps.len() > self.config.max_session_apps {
+            let excess = self.apps.len() - self.config.max_session_apps;
+            let mut evictable: Vec<(u64, String)> = self
+                .apps
+                .iter()
+                .filter(|(id, _)| !tick_apps.contains_key(*id))
+                .map(|(id, s)| (s.session_rx.saturating_add(s.session_tx), id.clone()))
+                .collect();
+            evictable.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            for (_, id) in evictable.into_iter().take(excess) {
+                self.apps.remove(&id);
+            }
+        }
+
+        let mut all_samples = Vec::with_capacity(self.apps.len());
+        let mut sum_app_rx_rate = 0.0;
+        let mut sum_app_tx_rate = 0.0;
+
+        for (app_id, session) in &self.apps {
+            let (rx_rate, tx_rate, connection_count, pids) = match tick_apps.get(app_id) {
+                Some(accum) if elapsed_secs > 0.0 && !is_baseline_tick => {
+                    let rx_r = (accum.rx_delta as f64) / elapsed_secs;
+                    let tx_r = (accum.tx_delta as f64) / elapsed_secs;
+                    sum_app_rx_rate += rx_r;
+                    sum_app_tx_rate += tx_r;
+                    (
+                        rx_r,
+                        tx_r,
+                        accum.connection_count,
+                        accum.pids.iter().copied().collect(),
+                    )
+                }
+                Some(accum) => (
+                    0.0,
+                    0.0,
+                    accum.connection_count,
+                    accum.pids.iter().copied().collect(),
+                ),
+                None => (0.0, 0.0, 0, Vec::new()),
+            };
+
+            all_samples.push(AppSample {
+                app_id: app_id.clone(),
+                name: session.name.clone(),
+                exe_path: session.exe_path.clone(),
+                attributed: session.attributed,
+                rx_bytes_per_sec: rx_rate,
+                tx_bytes_per_sec: tx_rate,
+                session_rx: session.session_rx,
+                session_tx: session.session_tx,
+                connection_count,
+                pids,
+            });
+        }
+
+        // `other` covers bandwidth seen on non-loopback network interfaces that is not
+        // accounted for by active TCP sockets in sock_diag. This can legitimately be
+        // sizable because:
+        //  - UDP/QUIC (HTTP/3, DNS, gaming, WebRTC) and ICMP/ARP are absent from dump_tcp
+        //  - /proc/net/dev counts L2/IP/TCP headers whereas tcp_info counts payload bytes
+        //  - TCP retransmissions are included in NIC byte counters but not tcpi_bytes_acked
+        //  - Very short-lived TCP sockets may open and close completely between polls
+        let other = OtherTraffic {
+            rx_bytes_per_sec: (iface_total.rx_bytes_per_sec - sum_app_rx_rate).max(0.0),
+            tx_bytes_per_sec: (iface_total.tx_bytes_per_sec - sum_app_tx_rate).max(0.0),
+        };
+
+        sort_and_cap_apps(&mut all_samples, self.config.max_apps);
+
+        self.previous_sockets = next_previous;
+        self.last_tick = Some(now);
+
+        let tick = AppsTick {
+            timestamp_ms: current_timestamp_ms(),
+            apps: all_samples,
+            other,
+            stats: CollectionStats {
+                sockets_seen,
+                sockets_attributed,
+                collection_ms: 0,
+            },
+        };
+
+        (tick, deltas)
+    }
+}
+
+fn sort_and_cap_apps(apps: &mut Vec<AppSample>, max_apps: usize) {
+    apps.sort_by(|a, b| {
+        let rate_a = a.rx_bytes_per_sec + a.tx_bytes_per_sec;
+        let rate_b = b.rx_bytes_per_sec + b.tx_bytes_per_sec;
+        let sess_a = a.session_rx.saturating_add(a.session_tx);
+        let sess_b = b.session_rx.saturating_add(b.session_tx);
+
+        rate_b
+            .total_cmp(&rate_a)
+            .then_with(|| sess_b.cmp(&sess_a))
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.app_id.cmp(&b.app_id))
+    });
+
+    if max_apps > 0 && apps.len() > max_apps {
+        let cutoff_session = apps[max_apps - 1]
+            .session_rx
+            .saturating_add(apps[max_apps - 1].session_tx);
+        let original = std::mem::take(apps);
+        *apps = original
+            .into_iter()
+            .enumerate()
+            .filter(|(idx, app)| {
+                *idx < max_apps || app.session_rx.saturating_add(app.session_tx) > cutoff_session
+            })
+            .map(|(_, app)| app)
+            .collect();
+    } else if max_apps == 0 {
+        apps.clear();
+    }
+}
+
+fn current_timestamp_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sockdiag::{Family, TcpState};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    #[derive(Default)]
+    struct FakeResolver {
+        inodes: HashMap<u32, PidKey>,
+        pids: HashMap<PidKey, AppIdentity>,
+        uids: HashMap<u32, FallbackIdentity>,
+        last_retained: Option<HashSet<PidKey>>,
+    }
+
+    impl FakeResolver {
+        fn bind_app(&mut self, inode: u32, pid: u32, app_id: &str, name: &str) {
+            let key = PidKey {
+                pid,
+                start_time: u64::from(pid) * 100,
+            };
+            self.inodes.insert(inode, key);
+            self.pids.insert(
+                key,
+                AppIdentity {
+                    app_id: app_id.to_string(),
+                    name: name.to_string(),
+                    exe_path: Some(PathBuf::from(app_id)),
+                },
+            );
+        }
+    }
+
+    impl SocketResolver for FakeResolver {
+        fn resolve_inodes(&mut self, requested: &HashSet<u32>) -> HashMap<u32, PidKey> {
+            requested
+                .iter()
+                .filter_map(|ino| self.inodes.get(ino).map(|&pid| (*ino, pid)))
+                .collect()
+        }
+
+        fn resolve_pid(&mut self, key: PidKey) -> Option<AppIdentity> {
+            self.pids.get(&key).cloned()
+        }
+
+        fn retain_pids(&mut self, live_pids: &HashSet<PidKey>) {
+            self.last_retained = Some(live_pids.clone());
+        }
+
+        fn resolve_uid(&mut self, uid: u32) -> FallbackIdentity {
+            self.uids
+                .get(&uid)
+                .cloned()
+                .unwrap_or_else(|| FallbackIdentity {
+                    app_id: format!("uid:{uid}"),
+                    name: if uid == 0 {
+                        "root (system)".to_string()
+                    } else if uid < 1000 {
+                        "system services".to_string()
+                    } else {
+                        format!("user {uid}")
+                    },
+                    attributed: false,
+                })
+        }
+    }
+
+    fn make_socket(cookie: u64, inode: u32, uid: u32, rx: u64, tx: u64) -> SocketStat {
+        SocketStat {
+            cookie,
+            inode,
+            uid,
+            family: Family::V4,
+            state: TcpState::Established,
+            local: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)), 50000),
+            remote: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 443),
+            bytes_sent_acked: tx,
+            bytes_received: rx,
+        }
+    }
+
+    fn make_loopback_v4(cookie: u64, inode: u32, rx: u64, tx: u64) -> SocketStat {
+        SocketStat {
+            cookie,
+            inode,
+            uid: 1000,
+            family: Family::V4,
+            state: TcpState::Established,
+            local: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 40000),
+            remote: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)), 8080),
+            bytes_sent_acked: tx,
+            bytes_received: rx,
+        }
+    }
+
+    fn make_loopback_v6(cookie: u64, inode: u32, rx: u64, tx: u64) -> SocketStat {
+        SocketStat {
+            cookie,
+            inode,
+            uid: 1000,
+            family: Family::V6,
+            state: TcpState::Established,
+            local: SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 40001),
+            remote: SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 8081),
+            bytes_sent_acked: tx,
+            bytes_received: rx,
+        }
+    }
+
+    fn zero_iface() -> AggregateSample {
+        AggregateSample {
+            rx_bytes_per_sec: 0.0,
+            tx_bytes_per_sec: 0.0,
+            rx_total: 0,
+            tx_total: 0,
+        }
+    }
+
+    #[test]
+    fn baseline_yields_zero_deltas_and_next_tick_yields_exact_increment() {
+        let mut engine = PerAppEngine::new();
+        let mut resolver = FakeResolver::default();
+        resolver.bind_app(10, 100, "/usr/bin/curl", "curl");
+
+        let t0 = Instant::now();
+        let (tick0, deltas0) = engine.update(
+            vec![make_socket(1, 10, 1000, 5_000, 2_000)],
+            &mut resolver,
+            zero_iface(),
+            t0,
+        );
+        assert!(deltas0.is_empty());
+        assert_eq!(tick0.apps.len(), 1);
+        assert_eq!(tick0.apps[0].rx_bytes_per_sec, 0.0);
+        assert_eq!(tick0.apps[0].tx_bytes_per_sec, 0.0);
+        assert_eq!(tick0.apps[0].session_rx, 0);
+        assert_eq!(tick0.apps[0].session_tx, 0);
+        assert_eq!(tick0.apps[0].connection_count, 1);
+
+        let t1 = t0 + Duration::from_secs(1);
+        let iface = AggregateSample {
+            rx_bytes_per_sec: 1_500.0,
+            tx_bytes_per_sec: 600.0,
+            rx_total: 10_000,
+            tx_total: 5_000,
+        };
+        let (tick1, deltas1) = engine.update(
+            vec![make_socket(1, 10, 1000, 6_200, 2_500)],
+            &mut resolver,
+            iface,
+            t1,
+        );
+
+        assert_eq!(
+            deltas1,
+            vec![AppDelta {
+                app_id: "/usr/bin/curl".to_string(),
+                name: "curl".to_string(),
+                exe_path: Some("/usr/bin/curl".to_string()),
+                rx_delta: 1_200,
+                tx_delta: 500,
+            }]
+        );
+        assert_eq!(tick1.apps[0].rx_bytes_per_sec, 1_200.0);
+        assert_eq!(tick1.apps[0].tx_bytes_per_sec, 500.0);
+        assert_eq!(tick1.apps[0].session_rx, 1_200);
+        assert_eq!(tick1.apps[0].session_tx, 500);
+        assert_eq!(tick1.other.rx_bytes_per_sec, 300.0);
+        assert_eq!(tick1.other.tx_bytes_per_sec, 100.0);
+        assert_eq!(tick1.stats.sockets_seen, 1);
+        assert_eq!(tick1.stats.sockets_attributed, 1);
+    }
+
+    #[test]
+    fn new_socket_mid_run_counts_fully_and_closed_socket_keeps_session_total() {
+        let mut engine = PerAppEngine::new();
+        let mut resolver = FakeResolver::default();
+        resolver.bind_app(10, 100, "/usr/bin/curl", "curl");
+        resolver.bind_app(20, 101, "/usr/bin/git", "git");
+
+        let t0 = Instant::now();
+        engine.update(
+            vec![make_socket(1, 10, 1000, 1_000, 500)],
+            &mut resolver,
+            zero_iface(),
+            t0,
+        );
+
+        // Tick 1: cookie 1 closed, cookie 2 appears fresh after polling started
+        let t1 = t0 + Duration::from_secs(1);
+        let (tick1, deltas1) = engine.update(
+            vec![make_socket(2, 20, 1000, 3_000, 700)],
+            &mut resolver,
+            zero_iface(),
+            t1,
+        );
+
+        assert_eq!(
+            deltas1,
+            vec![AppDelta {
+                app_id: "/usr/bin/git".to_string(),
+                name: "git".to_string(),
+                exe_path: Some("/usr/bin/git".to_string()),
+                rx_delta: 3_000,
+                tx_delta: 700,
+            }]
+        );
+
+        let git = tick1
+            .apps
+            .iter()
+            .find(|a| a.app_id == "/usr/bin/git")
+            .expect("git present");
+        assert_eq!(git.rx_bytes_per_sec, 3_000.0);
+        assert_eq!(git.tx_bytes_per_sec, 700.0);
+        assert_eq!(git.session_rx, 3_000);
+        assert_eq!(git.session_tx, 700);
+        assert_eq!(git.connection_count, 1);
+
+        let curl = tick1
+            .apps
+            .iter()
+            .find(|a| a.app_id == "/usr/bin/curl")
+            .expect("curl preserved after closing socket");
+        assert_eq!(curl.rx_bytes_per_sec, 0.0);
+        assert_eq!(curl.tx_bytes_per_sec, 0.0);
+        assert_eq!(curl.session_rx, 0);
+        assert_eq!(curl.session_tx, 0);
+        assert_eq!(curl.connection_count, 0);
+    }
+
+    #[test]
+    fn counter_decrease_yields_zero_and_rebaselines() {
+        let mut engine = PerAppEngine::new();
+        let mut resolver = FakeResolver::default();
+        resolver.bind_app(10, 100, "/usr/bin/curl", "curl");
+
+        let t0 = Instant::now();
+        engine.update(
+            vec![make_socket(1, 10, 1000, 5_000, 3_000)],
+            &mut resolver,
+            zero_iface(),
+            t0,
+        );
+
+        let t1 = t0 + Duration::from_secs(1);
+        let (tick1, deltas1) = engine.update(
+            vec![make_socket(1, 10, 1000, 200, 100)],
+            &mut resolver,
+            zero_iface(),
+            t1,
+        );
+        assert!(deltas1.is_empty());
+        assert_eq!(tick1.apps[0].rx_bytes_per_sec, 0.0);
+        assert_eq!(tick1.apps[0].tx_bytes_per_sec, 0.0);
+        assert_eq!(tick1.apps[0].session_rx, 0);
+
+        let t2 = t1 + Duration::from_secs(1);
+        let (tick2, deltas2) = engine.update(
+            vec![make_socket(1, 10, 1000, 1_000, 500)],
+            &mut resolver,
+            zero_iface(),
+            t2,
+        );
+        assert_eq!(
+            deltas2,
+            vec![AppDelta {
+                app_id: "/usr/bin/curl".to_string(),
+                name: "curl".to_string(),
+                exe_path: Some("/usr/bin/curl".to_string()),
+                rx_delta: 800,
+                tx_delta: 400,
+            }]
+        );
+        assert_eq!(tick2.apps[0].rx_bytes_per_sec, 800.0);
+        assert_eq!(tick2.apps[0].tx_bytes_per_sec, 400.0);
+        assert_eq!(tick2.apps[0].session_rx, 800);
+        assert_eq!(tick2.apps[0].session_tx, 400);
+    }
+
+    #[test]
+    fn aggregates_multiple_sockets_per_app_separates_apps_and_falls_back_to_uid() {
+        let mut engine = PerAppEngine::new();
+        let mut resolver = FakeResolver::default();
+        resolver.bind_app(10, 100, "/usr/lib/firefox/firefox", "firefox");
+        resolver.bind_app(11, 101, "/usr/lib/firefox/firefox", "firefox");
+        resolver.bind_app(20, 200, "/usr/bin/ssh", "ssh");
+
+        let t0 = Instant::now();
+        engine.update(
+            vec![
+                make_socket(1, 10, 1000, 1_000, 200),
+                make_socket(2, 11, 1000, 2_000, 300),
+                make_socket(3, 20, 1000, 500, 500),
+                // Inode 999 has no PID mapping -> UID fallback
+                make_socket(4, 999, 0, 100, 50),
+            ],
+            &mut resolver,
+            zero_iface(),
+            t0,
+        );
+
+        let t1 = t0 + Duration::from_secs(1);
+        let (tick1, _) = engine.update(
+            vec![
+                make_socket(1, 10, 1000, 1_600, 400),
+                make_socket(2, 11, 1000, 3_400, 800),
+                make_socket(3, 20, 1000, 900, 700),
+                make_socket(4, 999, 0, 500, 150),
+            ],
+            &mut resolver,
+            zero_iface(),
+            t1,
+        );
+
+        assert_eq!(tick1.stats.sockets_seen, 4);
+        assert_eq!(tick1.stats.sockets_attributed, 3);
+        assert_eq!(tick1.apps.len(), 3);
+
+        let firefox = tick1
+            .apps
+            .iter()
+            .find(|a| a.app_id == "/usr/lib/firefox/firefox")
+            .expect("firefox");
+        assert!(firefox.attributed);
+        assert_eq!(firefox.connection_count, 2);
+        assert_eq!(firefox.rx_bytes_per_sec, 2_000.0);
+        assert_eq!(firefox.tx_bytes_per_sec, 700.0);
+        assert_eq!(firefox.session_rx, 2_000);
+        assert_eq!(firefox.session_tx, 700);
+
+        let root_group = tick1
+            .apps
+            .iter()
+            .find(|a| a.app_id == "uid:0")
+            .expect("uid fallback");
+        assert!(!root_group.attributed);
+        assert_eq!(root_group.name, "root (system)");
+        assert_eq!(root_group.rx_bytes_per_sec, 400.0);
+        assert_eq!(root_group.tx_bytes_per_sec, 100.0);
+    }
+
+    #[test]
+    fn loopback_sockets_excluded_by_default_and_included_when_disabled() {
+        let mut resolver = FakeResolver::default();
+        resolver.bind_app(10, 100, "/usr/bin/redis", "redis");
+        resolver.bind_app(11, 101, "/usr/bin/local", "local");
+
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(1);
+
+        let mut excluded_engine = PerAppEngine::new();
+        assert!(excluded_engine.exclude_loopback());
+        excluded_engine.update(
+            vec![
+                make_loopback_v4(1, 10, 1_000, 1_000),
+                make_loopback_v6(2, 11, 2_000, 2_000),
+            ],
+            &mut resolver,
+            zero_iface(),
+            t0,
+        );
+        let (tick_excl, _) = excluded_engine.update(
+            vec![
+                make_loopback_v4(1, 10, 5_000, 5_000),
+                make_loopback_v6(2, 11, 6_000, 6_000),
+            ],
+            &mut resolver,
+            zero_iface(),
+            t1,
+        );
+        assert!(tick_excl.apps.is_empty());
+        assert_eq!(tick_excl.stats.sockets_seen, 0);
+
+        let mut included_engine = PerAppEngine::with_config(PerAppConfig {
+            exclude_loopback: false,
+            max_apps: 100,
+            ..PerAppConfig::default()
+        });
+        assert!(!included_engine.exclude_loopback());
+        included_engine.update(
+            vec![
+                make_loopback_v4(1, 10, 1_000, 1_000),
+                make_loopback_v6(2, 11, 2_000, 2_000),
+            ],
+            &mut resolver,
+            zero_iface(),
+            t0,
+        );
+        let (tick_incl, _) = included_engine.update(
+            vec![
+                make_loopback_v4(1, 10, 5_000, 5_000),
+                make_loopback_v6(2, 11, 6_000, 6_000),
+            ],
+            &mut resolver,
+            zero_iface(),
+            t1,
+        );
+        assert_eq!(tick_incl.apps.len(), 2);
+        assert_eq!(tick_incl.stats.sockets_seen, 2);
+        assert_eq!(tick_incl.apps[0].rx_bytes_per_sec, 4_000.0);
+    }
+
+    #[test]
+    fn other_clamps_at_zero_when_apps_exceed_iface_total() {
+        let mut engine = PerAppEngine::new();
+        let mut resolver = FakeResolver::default();
+        resolver.bind_app(10, 100, "/usr/bin/curl", "curl");
+
+        let t0 = Instant::now();
+        engine.update(
+            vec![make_socket(1, 10, 1000, 1_000, 500)],
+            &mut resolver,
+            zero_iface(),
+            t0,
+        );
+
+        let t1 = t0 + Duration::from_secs(1);
+        let iface = AggregateSample {
+            rx_bytes_per_sec: 1_000.0,
+            tx_bytes_per_sec: 100.0,
+            rx_total: 10_000,
+            tx_total: 1_000,
+        };
+        let (tick1, _) = engine.update(
+            vec![make_socket(1, 10, 1000, 5_000, 2_500)],
+            &mut resolver,
+            iface,
+            t1,
+        );
+
+        assert_eq!(tick1.other.rx_bytes_per_sec, 0.0);
+        assert_eq!(tick1.other.tx_bytes_per_sec, 0.0);
+    }
+
+    #[test]
+    fn rates_divide_by_real_elapsed_time_over_two_second_gap() {
+        let mut engine = PerAppEngine::new();
+        let mut resolver = FakeResolver::default();
+        resolver.bind_app(10, 100, "/usr/bin/curl", "curl");
+
+        let t0 = Instant::now();
+        engine.update(
+            vec![make_socket(1, 10, 1000, 1_000, 200)],
+            &mut resolver,
+            zero_iface(),
+            t0,
+        );
+
+        let t1 = t0 + Duration::from_secs(2);
+        let (tick1, _) = engine.update(
+            vec![make_socket(1, 10, 1000, 5_000, 1_200)],
+            &mut resolver,
+            zero_iface(),
+            t1,
+        );
+
+        assert_eq!(tick1.apps[0].rx_bytes_per_sec, 2_000.0);
+        assert_eq!(tick1.apps[0].tx_bytes_per_sec, 500.0);
+        assert_eq!(tick1.apps[0].session_rx, 4_000);
+        assert_eq!(tick1.apps[0].session_tx, 1_000);
+    }
+
+    #[test]
+    fn sorts_by_rate_then_session_then_name_and_applies_stable_cap() {
+        let mut engine = PerAppEngine::new();
+        let mut resolver = FakeResolver::default();
+
+        // Populate 104 apps:
+        // - Heavy vanished app ("heavy-idle") gets 1,000,000 session bytes on tick 1, then 0 rate on tick 2.
+        // - 102 active apps get steady 10 bytes/sec on tick 2 (session_total = 10), pushing heavy-idle beyond index 100.
+        // - Another vanished app ("tiny-idle") gets only 2 session bytes on tick 1, then 0 rate on tick 2 (<= 100th entry's session total 10), so it must be dropped.
+        // - Two tied-rate apps ("zeta" vs "alpha") check session + name tie-breaking.
+        let heavy_inode = 1_000;
+        let tiny_inode = 1_001;
+        resolver.bind_app(heavy_inode, 500, "/usr/bin/heavy-idle", "heavy-idle");
+        resolver.bind_app(tiny_inode, 501, "/usr/bin/tiny-idle", "tiny-idle");
+
+        let mut sockets_t0 = vec![
+            make_socket(9_000, heavy_inode, 1000, 0, 0),
+            make_socket(9_001, tiny_inode, 1000, 0, 0),
+        ];
+
+        for i in 0..102_u32 {
+            let inode = 2_000 + i;
+            let name = match i {
+                0 => "zeta".to_string(),
+                1 => "alpha".to_string(),
+                n => format!("worker-{n:03}"),
+            };
+            resolver.bind_app(inode, 600 + i, &format!("/usr/bin/{name}"), &name);
+            sockets_t0.push(make_socket(u64::from(i + 1), inode, 1000, 0, 0));
+        }
+
+        let t0 = Instant::now();
+        engine.update(sockets_t0, &mut resolver, zero_iface(), t0);
+
+        // Tick 1: accumulate session bytes for heavy-idle, tiny-idle, and worker-004
+        // (so worker-004 wins the equal-rate session tie-breaker against worker-003 on tick 2)
+        let mut sockets_t1 = vec![
+            make_socket(9_000, heavy_inode, 1000, 1_000_000, 0),
+            make_socket(9_001, tiny_inode, 1000, 2, 0),
+        ];
+        for i in 0..102_u32 {
+            let inode = 2_000 + i;
+            let pre_bytes = if i == 4 { 500 } else { 0 };
+            sockets_t1.push(make_socket(u64::from(i + 1), inode, 1000, pre_bytes, 0));
+        }
+        let t1 = t0 + Duration::from_secs(1);
+        engine.update(sockets_t1, &mut resolver, zero_iface(), t1);
+
+        // Tick 2: heavy-idle and tiny-idle drop to 0 rate; workers earn 10 bytes/sec each
+        // (except worker-002 earns 20 bytes/sec, alpha & zeta earn 15 bytes/sec each)
+        let mut sockets_t2 = vec![
+            make_socket(9_000, heavy_inode, 1000, 1_000_000, 0),
+            make_socket(9_001, tiny_inode, 1000, 2, 0),
+        ];
+        for i in 0..102_u32 {
+            let inode = 2_000 + i;
+            let pre_bytes = if i == 4 { 500 } else { 0 };
+            let delta = match i {
+                2 => 20,
+                0 | 1 => 15,
+                _ => 10,
+            };
+            sockets_t2.push(make_socket(
+                u64::from(i + 1),
+                inode,
+                1000,
+                pre_bytes + delta,
+                0,
+            ));
+        }
+        let t2 = t1 + Duration::from_secs(1);
+        let (tick2, _) = engine.update(sockets_t2, &mut resolver, zero_iface(), t2);
+
+        // Sort verification:
+        // - Rate desc: worker-002 (20 B/s), then alpha/zeta (15 B/s), then 10 B/s workers
+        // - Name asc tie-break (same rate 15, same session 15): alpha before zeta
+        // - Session desc tie-break (same rate 10): worker-004 (session 510) before worker-003 (session 10)
+        assert_eq!(tick2.apps[0].name, "worker-002");
+        assert_eq!(tick2.apps[1].name, "alpha");
+        assert_eq!(tick2.apps[2].name, "zeta");
+        assert_eq!(tick2.apps[3].name, "worker-004");
+        assert_eq!(tick2.apps[4].name, "worker-003");
+
+        // Stable cap verification:
+        // - Top 100 are the top 100 active workers (indices 0..100, 100th entry has session_rx = 10)
+        // - worker-100 & worker-101 (rate 10, session 10 <= 10) and tiny-idle (rate 0, session 2 <= 10) are dropped
+        // - heavy-idle (rate 0, session_rx = 1_000_000 > 10) is retained past index 100 -> 101 entries
+        assert_eq!(tick2.apps.len(), 101);
+        assert!(tick2.apps.iter().any(|a| a.name == "heavy-idle"));
+        assert!(!tick2.apps.iter().any(|a| a.name == "tiny-idle"));
+    }
+
+    #[test]
+    fn long_gap_exceeding_max_gap_rebaselines_without_spike() {
+        let mut engine = PerAppEngine::new();
+        let mut resolver = FakeResolver::default();
+        resolver.bind_app(10, 100, "/usr/bin/curl", "curl");
+
+        let t0 = Instant::now();
+        engine.update_with_max_gap(
+            vec![make_socket(1, 10, 1000, 1_000, 500)],
+            &mut resolver,
+            zero_iface(),
+            t0,
+            Some(Duration::from_secs(5)),
+        );
+
+        // Simulate 60s system suspend (> 5s limit) with large counter jump
+        let t_resume = t0 + Duration::from_secs(60);
+        let (tick_resume, deltas_resume) = engine.update_with_max_gap(
+            vec![make_socket(1, 10, 1000, 500_000, 200_000)],
+            &mut resolver,
+            zero_iface(),
+            t_resume,
+            Some(Duration::from_secs(5)),
+        );
+        assert!(deltas_resume.is_empty());
+        assert_eq!(tick_resume.apps[0].rx_bytes_per_sec, 0.0);
+        assert_eq!(tick_resume.apps[0].tx_bytes_per_sec, 0.0);
+        assert_eq!(tick_resume.apps[0].session_rx, 0);
+
+        // Next 1s tick uses re-baselined counter cleanly
+        let t_next = t_resume + Duration::from_secs(1);
+        let (tick_next, deltas_next) = engine.update_with_max_gap(
+            vec![make_socket(1, 10, 1000, 502_000, 200_500)],
+            &mut resolver,
+            zero_iface(),
+            t_next,
+            Some(Duration::from_secs(5)),
+        );
+        assert_eq!(deltas_next.len(), 1);
+        assert_eq!(deltas_next[0].rx_delta, 2_000);
+        assert_eq!(deltas_next[0].tx_delta, 500);
+        assert_eq!(tick_next.apps[0].rx_bytes_per_sec, 2_000.0);
+        assert_eq!(tick_next.apps[0].session_rx, 2_000);
+    }
+
+    #[test]
+    fn cookie_change_on_reused_port_tracks_new_socket_cleanly() {
+        let mut engine = PerAppEngine::new();
+        let mut resolver = FakeResolver::default();
+        resolver.bind_app(10, 100, "/usr/bin/curl", "curl");
+        resolver.bind_app(11, 101, "/usr/bin/git", "git");
+
+        let t0 = Instant::now();
+        engine.update(
+            vec![make_socket(100, 10, 1000, 5_000, 1_000)],
+            &mut resolver,
+            zero_iface(),
+            t0,
+        );
+
+        // Socket cookie 100 closes; cookie 200 opens on the exact same port (50000 -> 443)
+        let t1 = t0 + Duration::from_secs(1);
+        let (tick1, _) = engine.update(
+            vec![make_socket(200, 11, 1000, 1_200, 300)],
+            &mut resolver,
+            zero_iface(),
+            t1,
+        );
+
+        let git = tick1
+            .apps
+            .iter()
+            .find(|a| a.app_id == "/usr/bin/git")
+            .expect("new cookie on reused port should count full initial bytes");
+        assert_eq!(git.rx_bytes_per_sec, 1_200.0);
+        assert_eq!(git.tx_bytes_per_sec, 300.0);
+        assert_eq!(git.session_rx, 1_200);
+    }
+
+    #[test]
+    fn caps_vanished_session_apps_to_bound_memory() {
+        let mut engine = PerAppEngine::with_config(PerAppConfig {
+            exclude_loopback: true,
+            max_apps: 100,
+            max_session_apps: 3,
+        });
+        let mut resolver = FakeResolver::default();
+        for i in 0..5_u32 {
+            resolver.bind_app(
+                100 + i,
+                200 + i,
+                &format!("/usr/bin/app{i}"),
+                &format!("app{i}"),
+            );
+        }
+
+        let t0 = Instant::now();
+        engine.update(
+            vec![make_socket(1, 100, 1000, 0, 0)],
+            &mut resolver,
+            zero_iface(),
+            t0,
+        );
+
+        // Introduce 4 more short-lived apps with varying byte totals
+        let t1 = t0 + Duration::from_secs(1);
+        engine.update(
+            vec![
+                make_socket(2, 101, 1000, 100, 0),
+                make_socket(3, 102, 1000, 500, 0),
+                make_socket(4, 103, 1000, 50, 0),
+                make_socket(5, 104, 1000, 200, 0),
+            ],
+            &mut resolver,
+            zero_iface(),
+            t1,
+        );
+
+        assert!(engine.session_app_count() <= 4);
+
+        // On next tick only app4 is active; vanished entries are pruned to respect max_session_apps = 3
+        let t2 = t1 + Duration::from_secs(1);
+        engine.update(
+            vec![make_socket(5, 104, 1000, 300, 0)],
+            &mut resolver,
+            zero_iface(),
+            t2,
+        );
+        assert_eq!(engine.session_app_count(), 3);
+    }
+}

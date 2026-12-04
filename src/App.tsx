@@ -1,50 +1,73 @@
 import { useState } from "react";
-import reactLogo from "./assets/react.svg";
-import { invoke } from "@tauri-apps/api/core";
-import "./App.css";
+import { AppsView } from "@/components/apps/AppsView";
+import { Dashboard } from "@/components/Dashboard";
+import { HistoryView } from "@/components/history/HistoryView";
+import { InterfaceSelect } from "@/components/InterfaceSelect";
+import { SettingsDialog } from "@/components/SettingsDialog";
+import { StatusBadge } from "@/components/StatusBadge";
+import { WarningToaster } from "@/components/WarningToaster";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { useAppsFeed } from "@/hooks/useAppsFeed";
+import { useNetworkFeed } from "@/hooks/useNetworkFeed";
+
+type AppTab = "live" | "apps" | "history";
 
 function App() {
-  const [greetMsg, setGreetMsg] = useState("");
-  const [name, setName] = useState("");
-
-  async function greet() {
-    // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
-    setGreetMsg(await invoke("greet", { name }));
-  }
+  useNetworkFeed();
+  useAppsFeed();
+  const [activeTab, setActiveTab] = useState<AppTab>("live");
 
   return (
-    <main className="container">
-      <h1>Welcome to Tauri + React</h1>
+    <Tabs
+      value={activeTab}
+      onValueChange={(value) => {
+        if (value === "live" || value === "apps" || value === "history") {
+          setActiveTab(value);
+        }
+      }}
+      className="flex min-h-screen flex-col gap-0 bg-background text-foreground"
+    >
+      <header className="border-b border-border px-6 py-4">
+        <div className="mx-auto flex w-full max-w-6xl flex-wrap items-center justify-between gap-4">
+          <div className="flex items-center gap-3">
+            <h1 className="text-xl font-semibold tracking-tight">Fluxus</h1>
+            <StatusBadge />
+          </div>
 
-      <div className="row">
-        <a href="https://vite.dev" target="_blank">
-          <img src="/vite.svg" className="logo vite" alt="Vite logo" />
-        </a>
-        <a href="https://tauri.app" target="_blank">
-          <img src="/tauri.svg" className="logo tauri" alt="Tauri logo" />
-        </a>
-        <a href="https://react.dev" target="_blank">
-          <img src={reactLogo} className="logo react" alt="React logo" />
-        </a>
-      </div>
-      <p>Click on the Tauri, Vite, and React logos to learn more.</p>
+          <div className="flex flex-wrap items-center gap-3">
+            <TabsList aria-label="Dashboard views">
+              <TabsTrigger value="live">Live</TabsTrigger>
+              <TabsTrigger value="apps">Apps</TabsTrigger>
+              <TabsTrigger value="history">History</TabsTrigger>
+            </TabsList>
+            {activeTab === "live" && <InterfaceSelect />}
+            <SettingsDialog />
+          </div>
+        </div>
+      </header>
 
-      <form
-        className="row"
-        onSubmit={(e) => {
-          e.preventDefault();
-          greet();
-        }}
-      >
-        <input
-          id="greet-input"
-          onChange={(e) => setName(e.currentTarget.value)}
-          placeholder="Enter a name..."
-        />
-        <button type="submit">Greet</button>
-      </form>
-      <p>{greetMsg}</p>
-    </main>
+      <main className="mx-auto flex w-full max-w-6xl flex-1 flex-col p-6">
+        <TabsContent
+          value="live"
+          forceMount
+          className="data-[state=inactive]:hidden"
+        >
+          <Dashboard />
+        </TabsContent>
+        <TabsContent
+          value="apps"
+          forceMount
+          className="data-[state=inactive]:hidden"
+        >
+          <AppsView />
+        </TabsContent>
+        <TabsContent value="history">
+          <HistoryView isActive={activeTab === "history"} />
+        </TabsContent>
+      </main>
+
+      <WarningToaster />
+    </Tabs>
   );
 }
 

@@ -2,9 +2,23 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <link rel="icon" type="image/svg+xml" href="/vite.svg" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Tauri + React + Typescript</title>
+    <title>Fluxus</title>
+    <script>
+      (function () {
+        var saved = null;
+        try {
+          saved = window.localStorage.getItem("fluxus.theme");
+        } catch (e) {}
+        var isDark =
+          saved === "dark"
+            ? true
+            : saved === "light"
+              ? false
+              : window.matchMedia("(prefers-color-scheme: dark)").matches;
+        document.documentElement.classList.toggle("dark", isDark);
+      })();
+    </script>
   </head>
 
   <body>
