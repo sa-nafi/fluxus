@@ -53,6 +53,9 @@ jobs:
       - name: Run frontend unit tests
         run: npm test
 
+      - name: Build frontend bundle
+        run: npm run build
+
       - name: Check Rust formatting
         working-directory: src-tauri
         run: cargo fmt --check

@@ -440,13 +440,15 @@ where
                 let blocking_res = tokio::task::spawn_blocking(move || {
                     let started = Instant::now();
                     state.engine.set_exclude_loopback(exclude_lo);
+                    let max_gap = Some(period.saturating_mul(MAX_GAP_MULTIPLIER));
                     let res = match state.sock_diag.dump_tcp() {
                         Ok(sockets) => {
-                            let (mut tick, deltas) = state.engine.update(
+                            let (mut tick, deltas) = state.engine.update_with_max_gap(
                                 sockets,
                                 &mut state.resolver,
                                 iface_total,
                                 Instant::now(),
+                                max_gap,
                             );
                             tick.stats.collection_ms =
                                 u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);

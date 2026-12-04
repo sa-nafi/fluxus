@@ -1100,12 +1100,35 @@ mod tests {
                 .expect("client read_exact");
         });
 
-        let mut diag = SockDiag::new().expect("create SockDiag");
+        let mut diag = match SockDiag::new() {
+            Ok(d) => d,
+            Err(
+                err @ (SockDiagError::UnsupportedKernel(_) | SockDiagError::PermissionOrSocket(_)),
+            ) => {
+                eprintln!(
+                    "skipping loopback sock_diag test in restricted kernel environment: {err}"
+                );
+                return;
+            }
+            Err(err) => panic!("unexpected SockDiag::new error: {err}"),
+        };
         let deadline = Instant::now() + Duration::from_secs(2);
         let mut matched: Option<SocketStat> = None;
 
         while Instant::now() < deadline {
-            let sockets = diag.dump_tcp().expect("dump_tcp");
+            let sockets = match diag.dump_tcp() {
+                Ok(s) => s,
+                Err(
+                    err @ (SockDiagError::UnsupportedKernel(_)
+                    | SockDiagError::PermissionOrSocket(_)),
+                ) => {
+                    eprintln!(
+                        "skipping loopback sock_diag dump test in restricted kernel environment: {err}"
+                    );
+                    return;
+                }
+                Err(err) => panic!("unexpected dump_tcp error: {err}"),
+            };
             if let Some(stat) = sockets
                 .into_iter()
                 .find(|s| s.local == client_addr && s.remote == server_addr)

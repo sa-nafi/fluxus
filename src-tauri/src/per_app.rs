@@ -1,5 +1,5 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::app_identity::{AppIdentity, AppIdentityResolver, DesktopIndexStore, FallbackIdentity};
 use crate::models::{AggregateSample, AppSample, AppsTick, CollectionStats, OtherTraffic};
@@ -8,6 +8,7 @@ use crate::sockdiag::{SocketStat, is_loopback};
 
 const INET_DIAG_NOCOOKIE: u64 = u64::MAX;
 const DEFAULT_MAX_APPS: usize = 100;
+const DEFAULT_MAX_SESSION_APPS: usize = 2_000;
 
 /// Per-tick byte delta computed for a single application or UID fallback group.
 ///
@@ -31,8 +32,10 @@ pub struct AppDelta {
 pub struct PerAppConfig {
     /// Whether loopback-only sockets (`127.0.0.0/8`, `::1`, `::ffff:127.x`) are excluded.
     pub exclude_loopback: bool,
-    /// Maximum number of apps retained before applying the stable-session cutoff (`100`).
+    /// Maximum number of apps retained in each emitted tick before applying the stable-session cutoff (`100`).
     pub max_apps: usize,
+    /// Soft cap on session-retained apps (excess vanished apps with lowest totals are evicted).
+    pub max_session_apps: usize,
 }
 
 impl Default for PerAppConfig {
@@ -40,6 +43,7 @@ impl Default for PerAppConfig {
         Self {
             exclude_loopback: true,
             max_apps: DEFAULT_MAX_APPS,
+            max_session_apps: DEFAULT_MAX_SESSION_APPS,
         }
     }
 }
@@ -209,6 +213,16 @@ impl PerAppEngine {
         self.config.exclude_loopback
     }
 
+    /// Returns the number of live socket baselines currently retained in memory.
+    pub fn tracked_socket_count(&self) -> usize {
+        self.previous_sockets.len()
+    }
+
+    /// Returns the number of session apps currently retained in memory.
+    pub fn session_app_count(&self) -> usize {
+        self.apps.len()
+    }
+
     /// Computes a per-app [`AppsTick`] and per-app byte deltas from a raw socket snapshot.
     ///
     /// Note on short-lived sockets: any socket cookie/inode absent from `sockets` is removed
@@ -221,11 +235,36 @@ impl PerAppEngine {
         iface_total: AggregateSample,
         now: Instant,
     ) -> (AppsTick, Vec<AppDelta>) {
-        let elapsed_secs = self
+        self.update_with_max_gap(sockets, resolver, iface_total, now, None)
+    }
+
+    /// Computes a per-app [`AppsTick`] and deltas while re-baselining socket counters if
+    /// elapsed time since the previous tick exceeds `max_gap` (preventing spikes after suspend/resume).
+    pub fn update_with_max_gap(
+        &mut self,
+        sockets: Vec<SocketStat>,
+        resolver: &mut impl SocketResolver,
+        iface_total: AggregateSample,
+        now: Instant,
+        max_gap: Option<Duration>,
+    ) -> (AppsTick, Vec<AppDelta>) {
+        let elapsed = self
             .last_tick
-            .map(|prev| now.saturating_duration_since(prev).as_secs_f64())
-            .unwrap_or(0.0);
-        let is_baseline_tick = self.last_tick.is_none();
+            .map(|prev| now.saturating_duration_since(prev));
+        let gap_exceeded = matches!((elapsed, max_gap), (Some(e), Some(limit)) if e > limit);
+        if gap_exceeded {
+            tracing::info!(
+                elapsed_ms = elapsed.map(|d| d.as_millis()).unwrap_or(0),
+                "per-app sampling gap exceeded threshold; re-baselining sockets to prevent spike"
+            );
+        }
+
+        let elapsed_secs = if gap_exceeded {
+            0.0
+        } else {
+            elapsed.map(|d| d.as_secs_f64()).unwrap_or(0.0)
+        };
+        let is_baseline_tick = self.last_tick.is_none() || gap_exceeded;
 
         let filtered: Vec<SocketStat> = sockets
             .into_iter()
@@ -356,6 +395,21 @@ impl PerAppEngine {
                     session_rx: accum.rx_delta,
                     session_tx: accum.tx_delta,
                 });
+        }
+
+        // Evict vanished inactive apps with smallest session totals if `self.apps` exceeds cap.
+        if self.config.max_session_apps > 0 && self.apps.len() > self.config.max_session_apps {
+            let excess = self.apps.len() - self.config.max_session_apps;
+            let mut evictable: Vec<(u64, String)> = self
+                .apps
+                .iter()
+                .filter(|(id, _)| !tick_apps.contains_key(*id))
+                .map(|(id, s)| (s.session_rx.saturating_add(s.session_tx), id.clone()))
+                .collect();
+            evictable.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            for (_, id) in evictable.into_iter().take(excess) {
+                self.apps.remove(&id);
+            }
         }
 
         let mut all_samples = Vec::with_capacity(self.apps.len());
@@ -848,6 +902,7 @@ mod tests {
         let mut included_engine = PerAppEngine::with_config(PerAppConfig {
             exclude_loopback: false,
             max_apps: 100,
+            ..PerAppConfig::default()
         });
         assert!(!included_engine.exclude_loopback());
         included_engine.update(
@@ -1023,5 +1078,136 @@ mod tests {
         assert_eq!(tick2.apps.len(), 101);
         assert!(tick2.apps.iter().any(|a| a.name == "heavy-idle"));
         assert!(!tick2.apps.iter().any(|a| a.name == "tiny-idle"));
+    }
+
+    #[test]
+    fn long_gap_exceeding_max_gap_rebaselines_without_spike() {
+        let mut engine = PerAppEngine::new();
+        let mut resolver = FakeResolver::default();
+        resolver.bind_app(10, 100, "/usr/bin/curl", "curl");
+
+        let t0 = Instant::now();
+        engine.update_with_max_gap(
+            vec![make_socket(1, 10, 1000, 1_000, 500)],
+            &mut resolver,
+            zero_iface(),
+            t0,
+            Some(Duration::from_secs(5)),
+        );
+
+        // Simulate 60s system suspend (> 5s limit) with large counter jump
+        let t_resume = t0 + Duration::from_secs(60);
+        let (tick_resume, deltas_resume) = engine.update_with_max_gap(
+            vec![make_socket(1, 10, 1000, 500_000, 200_000)],
+            &mut resolver,
+            zero_iface(),
+            t_resume,
+            Some(Duration::from_secs(5)),
+        );
+        assert!(deltas_resume.is_empty());
+        assert_eq!(tick_resume.apps[0].rx_bytes_per_sec, 0.0);
+        assert_eq!(tick_resume.apps[0].tx_bytes_per_sec, 0.0);
+        assert_eq!(tick_resume.apps[0].session_rx, 0);
+
+        // Next 1s tick uses re-baselined counter cleanly
+        let t_next = t_resume + Duration::from_secs(1);
+        let (tick_next, deltas_next) = engine.update_with_max_gap(
+            vec![make_socket(1, 10, 1000, 502_000, 200_500)],
+            &mut resolver,
+            zero_iface(),
+            t_next,
+            Some(Duration::from_secs(5)),
+        );
+        assert_eq!(deltas_next.len(), 1);
+        assert_eq!(deltas_next[0].rx_delta, 2_000);
+        assert_eq!(deltas_next[0].tx_delta, 500);
+        assert_eq!(tick_next.apps[0].rx_bytes_per_sec, 2_000.0);
+        assert_eq!(tick_next.apps[0].session_rx, 2_000);
+    }
+
+    #[test]
+    fn cookie_change_on_reused_port_tracks_new_socket_cleanly() {
+        let mut engine = PerAppEngine::new();
+        let mut resolver = FakeResolver::default();
+        resolver.bind_app(10, 100, "/usr/bin/curl", "curl");
+        resolver.bind_app(11, 101, "/usr/bin/git", "git");
+
+        let t0 = Instant::now();
+        engine.update(
+            vec![make_socket(100, 10, 1000, 5_000, 1_000)],
+            &mut resolver,
+            zero_iface(),
+            t0,
+        );
+
+        // Socket cookie 100 closes; cookie 200 opens on the exact same port (50000 -> 443)
+        let t1 = t0 + Duration::from_secs(1);
+        let (tick1, _) = engine.update(
+            vec![make_socket(200, 11, 1000, 1_200, 300)],
+            &mut resolver,
+            zero_iface(),
+            t1,
+        );
+
+        let git = tick1
+            .apps
+            .iter()
+            .find(|a| a.app_id == "/usr/bin/git")
+            .expect("new cookie on reused port should count full initial bytes");
+        assert_eq!(git.rx_bytes_per_sec, 1_200.0);
+        assert_eq!(git.tx_bytes_per_sec, 300.0);
+        assert_eq!(git.session_rx, 1_200);
+    }
+
+    #[test]
+    fn caps_vanished_session_apps_to_bound_memory() {
+        let mut engine = PerAppEngine::with_config(PerAppConfig {
+            exclude_loopback: true,
+            max_apps: 100,
+            max_session_apps: 3,
+        });
+        let mut resolver = FakeResolver::default();
+        for i in 0..5_u32 {
+            resolver.bind_app(
+                100 + i,
+                200 + i,
+                &format!("/usr/bin/app{i}"),
+                &format!("app{i}"),
+            );
+        }
+
+        let t0 = Instant::now();
+        engine.update(
+            vec![make_socket(1, 100, 1000, 0, 0)],
+            &mut resolver,
+            zero_iface(),
+            t0,
+        );
+
+        // Introduce 4 more short-lived apps with varying byte totals
+        let t1 = t0 + Duration::from_secs(1);
+        engine.update(
+            vec![
+                make_socket(2, 101, 1000, 100, 0),
+                make_socket(3, 102, 1000, 500, 0),
+                make_socket(4, 103, 1000, 50, 0),
+                make_socket(5, 104, 1000, 200, 0),
+            ],
+            &mut resolver,
+            zero_iface(),
+            t1,
+        );
+
+        assert!(engine.session_app_count() <= 4);
+
+        // On next tick only app4 is active; vanished entries are pruned to respect max_session_apps = 3
+        let t2 = t1 + Duration::from_secs(1);
+        engine.update(
+            vec![make_socket(5, 104, 1000, 300, 0)],
+            &mut resolver,
+            zero_iface(),
+            t2,
+        );
+        assert_eq!(engine.session_app_count(), 3);
     }
 }

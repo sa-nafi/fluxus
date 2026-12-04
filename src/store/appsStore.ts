@@ -62,7 +62,6 @@ export interface AppsState {
   lastTickAtMs: number | null;
   sparklines: Record<string, AppSparklineHistory>;
   chartHistory: AppsChartSample[];
-  appNamesById: Record<string, string>;
   search: string;
   sortColumn: AppSortColumn;
   sortDirection: SortDirection;
@@ -221,7 +220,6 @@ const INITIAL_STATE = {
   lastTickAtMs: null as number | null,
   sparklines: {} as Record<string, AppSparklineHistory>,
   chartHistory: [] as AppsChartSample[],
-  appNamesById: {} as Record<string, string>,
   search: "",
   sortColumn: "totalRate" as AppSortColumn,
   sortDirection: "desc" as SortDirection,
@@ -257,11 +255,9 @@ export const useAppsStore = create<AppsState>()((set) => ({
         }
       }
 
-      const nextNames: Record<string, string> = { ...state.appNamesById };
       const byApp: Record<string, number> = {};
 
       for (const app of tick.apps) {
-        nextNames[app.appId] = app.name;
         const rate = app.rxBytesPerSec + app.txBytesPerSec;
         if (rate > 0) {
           byApp[app.appId] = rate;
@@ -313,7 +309,6 @@ export const useAppsStore = create<AppsState>()((set) => ({
           ...state.chartHistory.slice(chartStart),
           nextChartSample,
         ],
-        appNamesById: nextNames,
         frozenOrder: nextFrozenOrder,
       };
     });
