@@ -27,6 +27,7 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let app_data_dir = app.path().app_data_dir()?;
             let db_path = app_data_dir.join("fluxus.db");
@@ -46,7 +47,8 @@ pub fn run() {
             commands::get_usage_by_day,
             commands::get_usage_by_month,
             commands::get_usage_by_interface,
-            commands::export_usage
+            commands::export_usage,
+            commands::write_export_file
         ])
         .build(tauri::generate_context!())
         .expect("error while running tauri application")

@@ -122,3 +122,18 @@ pub async fn export_usage(
 ) -> Result<String, String> {
     run_storage_query(sampler, storage, move |db| db.export_usage(format)).await
 }
+
+/// Generates CSV or JSON usage export data and writes it to the user-selected `path`.
+#[tauri::command]
+pub async fn write_export_file(
+    path: String,
+    format: ExportFormat,
+    sampler: State<'_, SamplerHandle>,
+    storage: State<'_, Arc<UsageStorage>>,
+) -> Result<(), String> {
+    let contents = run_storage_query(sampler, storage, move |db| db.export_usage(format)).await?;
+    tokio::task::spawn_blocking(move || std::fs::write(&path, contents))
+        .await
+        .map_err(|err| format!("export write task failed: {err}"))?
+        .map_err(|err| format!("failed to write export file: {err}"))
+}

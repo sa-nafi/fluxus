@@ -1,8 +1,6 @@
 import { WifiOff } from "lucide-react";
 import { BandwidthChart } from "@/components/BandwidthChart";
-import { InterfaceSelect } from "@/components/InterfaceSelect";
 import { SpeedCards } from "@/components/SpeedCards";
-import { StatusBadge } from "@/components/StatusBadge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useNetworkStore } from "@/store/networkStore";
@@ -42,7 +40,7 @@ function LoadingSkeleton() {
   );
 }
 
-/** Main live network activity dashboard layout. */
+/** Live network activity dashboard panel. */
 export function Dashboard() {
   const status = useNetworkStore((state) => state.status);
   const hasTick = useNetworkStore((state) => state.latestTick !== null);
@@ -50,46 +48,36 @@ export function Dashboard() {
     (state) => state.latestTick?.interfaces.length ?? 0,
   );
 
-  return (
-    <div className="flex min-h-screen flex-col bg-background text-foreground">
-      <header className="border-b border-border px-6 py-4">
-        <div className="mx-auto flex w-full max-w-6xl flex-wrap items-center justify-between gap-4">
-          <div className="flex items-center gap-3">
-            <h1 className="text-xl font-semibold tracking-tight">Fluxus</h1>
-            <StatusBadge />
-          </div>
-          <InterfaceSelect />
-        </div>
-      </header>
+  if (!hasTick && status === "connecting") {
+    return <LoadingSkeleton />;
+  }
 
-      <main className="mx-auto flex w-full max-w-6xl flex-1 flex-col gap-4 p-6">
-        {!hasTick && status === "connecting" ? (
-          <LoadingSkeleton />
-        ) : hasTick && interfaceCount === 0 ? (
-          <Card>
-            <CardHeader>
-              <CardTitle className="flex items-center gap-2 text-base">
-                <WifiOff
-                  aria-hidden="true"
-                  className="size-4 text-muted-foreground"
-                />
-                No network interfaces found
-              </CardTitle>
-            </CardHeader>
-            <CardContent>
-              <p className="text-sm text-muted-foreground">
-                Fluxus did not detect any active or reporting network interfaces
-                in /proc/net/dev.
-              </p>
-            </CardContent>
-          </Card>
-        ) : (
-          <>
-            <SpeedCards />
-            <BandwidthChart />
-          </>
-        )}
-      </main>
+  if (hasTick && interfaceCount === 0) {
+    return (
+      <Card>
+        <CardHeader>
+          <CardTitle className="flex items-center gap-2 text-base">
+            <WifiOff
+              aria-hidden="true"
+              className="size-4 text-muted-foreground"
+            />
+            No network interfaces found
+          </CardTitle>
+        </CardHeader>
+        <CardContent>
+          <p className="text-sm text-muted-foreground">
+            Fluxus did not detect any active or reporting network interfaces in
+            /proc/net/dev.
+          </p>
+        </CardContent>
+      </Card>
+    );
+  }
+
+  return (
+    <div className="space-y-4">
+      <SpeedCards />
+      <BandwidthChart />
     </div>
   );
 }

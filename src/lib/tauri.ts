@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { save } from "@tauri-apps/plugin-dialog";
 import type { DayUsage } from "@/types/generated/DayUsage";
 import type { ExportFormat } from "@/types/generated/ExportFormat";
 import type { InterfaceUsage } from "@/types/generated/InterfaceUsage";
@@ -74,4 +75,28 @@ export function getUsageByInterface(
 /** Exports persisted hourly usage records as CSV or JSON text. */
 export function exportUsage(format: ExportFormat): Promise<string> {
   return invoke<string>("export_usage", { format });
+}
+
+/** Opens the native OS save dialog for exporting usage data. */
+export function saveExportDialog(
+  format: ExportFormat,
+  defaultFilename: string,
+): Promise<string | null> {
+  return save({
+    defaultPath: defaultFilename,
+    filters: [
+      {
+        name: format === "csv" ? "CSV (Comma Separated)" : "JSON",
+        extensions: [format],
+      },
+    ],
+  });
+}
+
+/** Writes exported CSV or JSON usage data to `path` via the Rust backend. */
+export function writeExportFile(
+  path: string,
+  format: ExportFormat,
+): Promise<void> {
+  return invoke<void>("write_export_file", { path, format });
 }

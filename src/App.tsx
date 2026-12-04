@@ -1,9 +1,58 @@
+import { useState } from "react";
 import { Dashboard } from "@/components/Dashboard";
+import { HistoryView } from "@/components/history/HistoryView";
+import { InterfaceSelect } from "@/components/InterfaceSelect";
+import { StatusBadge } from "@/components/StatusBadge";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useNetworkFeed } from "@/hooks/useNetworkFeed";
+
+type AppTab = "live" | "history";
 
 function App() {
   useNetworkFeed();
-  return <Dashboard />;
+  const [activeTab, setActiveTab] = useState<AppTab>("live");
+
+  return (
+    <Tabs
+      value={activeTab}
+      onValueChange={(value) => {
+        if (value === "live" || value === "history") {
+          setActiveTab(value);
+        }
+      }}
+      className="flex min-h-screen flex-col gap-0 bg-background text-foreground"
+    >
+      <header className="border-b border-border px-6 py-4">
+        <div className="mx-auto flex w-full max-w-6xl flex-wrap items-center justify-between gap-4">
+          <div className="flex items-center gap-3">
+            <h1 className="text-xl font-semibold tracking-tight">Fluxus</h1>
+            <StatusBadge />
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3">
+            <TabsList aria-label="Dashboard views">
+              <TabsTrigger value="live">Live</TabsTrigger>
+              <TabsTrigger value="history">History</TabsTrigger>
+            </TabsList>
+            {activeTab === "live" && <InterfaceSelect />}
+          </div>
+        </div>
+      </header>
+
+      <main className="mx-auto flex w-full max-w-6xl flex-1 flex-col p-6">
+        <TabsContent
+          value="live"
+          forceMount
+          className="data-[state=inactive]:hidden"
+        >
+          <Dashboard />
+        </TabsContent>
+        <TabsContent value="history">
+          <HistoryView isActive={activeTab === "history"} />
+        </TabsContent>
+      </main>
+    </Tabs>
+  );
 }
 
 export default App;
