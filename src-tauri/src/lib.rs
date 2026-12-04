@@ -3,12 +3,16 @@ use std::sync::Arc;
 use tauri::Manager;
 use tracing_subscriber::EnvFilter;
 
+/// Application identity and UID fallback resolution.
+pub mod app_identity;
 /// Tauri IPC commands exposed to the frontend.
 pub mod commands;
 /// Network interface counter collection and parsing.
 pub mod interfaces;
 /// Shared serializable data types for backend and frontend contracts.
 pub mod models;
+/// Socket-inode to process `(pid, start_time)` attribution.
+pub mod procmap;
 /// Periodic sampling loop and rate aggregation.
 pub mod sampler;
 /// Persisted JSON settings store.
