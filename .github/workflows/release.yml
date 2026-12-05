@@ -3,15 +3,16 @@ name: Release
 on:
   push:
     tags:
-      - "v*"
+      - "v[0-9]+.[0-9]+.[0-9]+"
   workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
-  release:
-    runs-on: ubuntu-latest
+  test:
+    name: Run CI checks
+    runs-on: ubuntu-22.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -38,6 +39,8 @@ jobs:
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
@@ -45,15 +48,134 @@ jobs:
           workspaces: "src-tauri"
 
       - name: Install npm dependencies
-        run: npm install
+        run: npm ci
 
-      - name: Build and release Tauri bundles
-        uses: tauri-apps/tauri-action@v0
+      - name: Check version consistency
+        run: npm run version:check
+
+      - name: Check documentation links
+        run: npm run docs:check
+
+      - name: Verify tag matches package version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          PKG_VER="$(node -p "require('./package.json').version")"
+          if [ "$TAG_VER" != "$PKG_VER" ]; then
+            echo "Tag version ($TAG_VER) does not match package.json version ($PKG_VER)"
+            exit 1
+          fi
+
+      - name: Lint frontend
+        run: npm run lint
+
+      - name: Typecheck frontend
+        run: npm run typecheck
+
+      - name: Run frontend unit tests
+        run: npm test
+
+      - name: Build frontend bundle
+        run: npm run build
+
+      - name: Check Rust formatting
+        working-directory: src-tauri
+        run: cargo fmt --check
+
+      - name: Run Rust clippy
+        working-directory: src-tauri
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run Rust tests
+        working-directory: src-tauri
+        run: cargo test
+
+  release:
+    name: Build & Publish Draft Release
+    needs: test
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Tauri Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            rpm
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: "npm"
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "src-tauri"
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Build Linux bundles (.deb, .rpm, .AppImage)
+        run: npm run tauri build
+
+      - name: Stage release artifacts and generate SHA256SUMS
+        run: |
+          mkdir -p release-assets
+          cp src-tauri/target/release/bundle/deb/*.deb release-assets/
+          cp src-tauri/target/release/bundle/rpm/*.rpm release-assets/
+          cp src-tauri/target/release/bundle/appimage/*.AppImage release-assets/
+          (
+            cd release-assets
+            sha256sum * > SHA256SUMS
+            sha256sum -c SHA256SUMS
+          )
+          ls -lh release-assets
+
+      - name: Extract release notes from CHANGELOG.md
+        run: |
+          VERSION="$(node -p "require('./package.json').version")"
+          node -e '
+            const fs = require("fs");
+            const ver = process.argv[1];
+            const md = fs.readFileSync("CHANGELOG.md", "utf8");
+            const esc = ver.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+            const re = new RegExp(`^## \\[${esc}\\][^\\n]*\\n([\\s\\S]*?)(?=^## \\[|\\Z)`, "m");
+            const match = md.match(re) || md.match(/^## \[Unreleased\][^\n]*\n([\s\S]*?)(?=^## \[|$)/m);
+            const body = match ? match[1].trim() : "See CHANGELOG.md for release notes.";
+            fs.writeFileSync("release-notes.md", body + "\n");
+          ' "$VERSION"
+
+      # Optional signing (future):
+      #   To sign SHA256SUMS with GPG, import GPG_PRIVATE_KEY from secrets and run:
+      #     gpg --batch --yes --armor --detach-sign -o release-assets/SHA256SUMS.asc release-assets/SHA256SUMS
+      #   and add release-assets/SHA256SUMS.asc to the files list below.
+
+      - name: Create draft GitHub Release
+        uses: softprops/action-gh-release@v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          tagName: v__VERSION__
-          releaseName: "Fluxus v__VERSION__"
-          releaseBody: "See CHANGELOG.md for release notes."
-          releaseDraft: true
+          draft: true
           prerelease: false
+          name: "Fluxus ${{ github.ref_name }}"
+          body_path: release-notes.md
+          files: |
+            release-assets/*.deb
+            release-assets/*.rpm
+            release-assets/*.AppImage
+            release-assets/SHA256SUMS

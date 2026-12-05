@@ -7,6 +7,7 @@ import {
   selectSeries,
   useNetworkStore,
 } from "@/store/networkStore";
+import { DEFAULT_SETTINGS, useSettingsStore } from "@/store/settingsStore";
 import type { NetworkTick } from "@/types/generated/NetworkTick";
 
 function makeTick(
@@ -51,6 +52,7 @@ function makeTick(
 describe("networkStore", () => {
   beforeEach(() => {
     useNetworkStore.getState().reset();
+    useSettingsStore.getState().reset();
   });
 
   it("ignores zeroed startup snapshot and remains connecting", () => {
@@ -163,10 +165,11 @@ describe("networkStore", () => {
 
   it("scales stale threshold for slower 2s sample intervals and deduplicates warnings", () => {
     const store = useNetworkStore.getState();
-    store.setSettings({
-      sampleIntervalMs: 2_000,
-      theme: "system",
-      appsBannerDismissed: false,
+    useSettingsStore.setState({
+      settings: {
+        ...DEFAULT_SETTINGS,
+        sampleIntervalMs: 2_000,
+      },
     });
     store.pushTick(
       makeTick(1000, { rxRate: 100, txRate: 50, rxTotal: 100, txTotal: 50 }),

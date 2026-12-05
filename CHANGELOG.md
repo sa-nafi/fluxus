@@ -2,6 +2,28 @@
 
 All notable changes to Fluxus are documented in this file.
 
+## [Unreleased]
+
+## [1.0.0] - 2026-12-05
+
+First complete release spanning Phases 1–3: unprivileged Linux interface & per-app TCP bandwidth monitoring, local SQLite v4 history, data caps and rate alerts, system tray integration, live Connection Inspector, and Linux packaging (`.deb`, `.rpm`, `.AppImage`).
+
+### Upgrade Notes
+
+- **Automatic migrations:** Upgrading from `0.1.0` or `0.2.0` automatically migrates `settings.json` from `app_data_dir` (`~/.local/share/com.fluxus.app/`) to `app_config_dir` (`~/.config/com.fluxus.app/`) once, and upgrades `fluxus.db` non-destructively to SQLite schema v4 (preserving legacy Phase 2 per-app rows under `interface = '*'`).
+- **Backup first:** Before upgrading from an earlier build, create a backup via **Settings → Data → Backup database** (or copy `~/.local/share/com.fluxus.app/fluxus.db`).
+
+### Added
+
+- **Versioned Settings System (`settings.rs`, `models.rs`)**: Replaced `AppSettings` with versioned `Settings` stored atomically (`temp + fsync + rename`) in `app_config_dir/settings.json`, featuring per-field validation/defaults, corrupt file quarantine (`settings.json.bad` + `"fluxus://warning"`), one-time migration from Phase 1/2 `app_data_dir/settings.json`, `RwLock`-backed `SettingsStore`, `"settings://changed"` events, live application of `sampleIntervalMs` / `excludeLoopback` / `retentionDays`, `reset_settings`, and deprecated one-off wrappers.
+- **Data Management & Diagnostics (`storage.rs`, `commands.rs`)**: Added `get_db_info`, manual + startup + daily retention pruning (`prune_now`), busy-flagged non-blocking `vacuum_db`, SQLite online `backup_database` (via `rusqlite` `backup` feature), validated pre-launch staged `restore_database` (creating timestamped safety backups and returning `"restart required"`), `"RESET"` token enforcement on `reset_usage_data`, and privacy-sanitized `get_diagnostics` (`$HOME` redacted to `~`, no hostnames/usernames/IPs).
+- **Settings Page & Store (`settingsStore.ts`, `SettingsView.tsx`)**: Replaced `<SettingsDialog />` with a fourth top-level **Settings** tab (General, Data, Privacy with live table row counts, About with copyable diagnostics), optimistic updates with rollback on error, and confirmation dialogs for Restore and Reset (`RESET`).
+- **Interface-Aware Per-App Stats (`ifaddrs.rs`, `sockdiag.rs`, `per_app.rs`, `sampler.rs`)**: Added local-address-to-interface resolution via `libc::getifaddrs` (IPv4, IPv6 link-local with `idiag_if` `scope_id`, IPv4-mapped IPv6, duplicate-IP -> `"unknown"`, refreshed every `5s` and on interface-set changes), per-`(app, interface)` delta tracking, `AppsTick.interface`, per-scope `"Other"` rates, and `set_apps_scope` switching without resetting session totals.
+- **SQLite Schema v3 & Scoped History UI (`storage.rs`, `AppsView.tsx`, `TopAppsList.tsx`)**: Migrated `app_usage_hourly` -> `app_usage_iface_hourly` non-destructively (preserving legacy rows under `interface = '*'`), added optional `interface` filtering to `get_top_apps` / `get_apps_range_total` / `get_app_usage_by_day` / `get_app_total_usage` / `export_usage`, added independent interface selectors to **Apps** (initialized from Live) and **History → Apps** (with legacy `'*'` exclusion notice), and documented approximation limits in `docs/per-app-design.md`.
+- **Data Caps & Rate Alert Rules (`caps.rs`, `storage.rs`, `AlertsSection.tsx`, `DataCapsCard.tsx`, `AlertsPopover.tsx`)**: Added configurable `DataCap`s (Daily/Weekly/Monthly/BillingCycle with DST & `chrono-tz` local-time boundaries and `>=10%` linear projections) and in-memory `AlertRule`s (duration + cooldown), SQLite v4 `cap_events` (once-per-period threshold deduplication) and `alerts` (200-row history), `tauri-plugin-notification` with non-fatal `"fluxus://alert"` toast fallback, Live progress card, header Alerts popover, and Settings → Alerts CRUD UI.
+- **System Tray, Background Mode, Single Instance & Autostart (`tray.rs`, `lib.rs`, `sampler.rs`, `docs/tray-and-gnome.md`)**: Added monochrome tray icon (`tray-mono.png`) with throttled live speed/worst-cap menu items, close-to-tray with graceful fallback when StatusNotifier/AppIndicator is absent (`trayAvailable: false`, forcing `closeToTray = false`), visibility-gated frontend emissions with immediate snapshot on restore, `tauri-plugin-single-instance`, `tauri-plugin-autostart` (`--minimized`) synced to live autostart state, Settings → General Desktop & Background toggles, and GNOME/DE documentation.
+- **Connection Inspector (`services.rs`, `rdns.rs`, `commands.rs`, `ConnectionsView.tsx`)**: Added on-demand, bounded `get_connections` (up to 500 items, server-side filtered & sorted, optional lightweight listening ports without extra netlink calls), embedded + `/etc/services` TCP service names, opt-in off-by-default `reverseDnsEnabled` (`libc::getnameinfo` with 1,000-entry 10m TTL cache and 5/s rate limiter), **Connections** tab polling every 2s only while visible & focused with hover-freeze and read-only copy actions, **Apps** `"View connections"` deep-link, collapsible TCP state explainer, and privacy enforcement tests.
+
 ## [0.2.0] - 2026-12-05
 
 ### Added

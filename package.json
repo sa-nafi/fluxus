@@ -1,7 +1,7 @@
 {
   "name": "fluxus",
   "private": true,
-  "version": "0.1.0",
+  "version": "1.0.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -12,7 +12,10 @@
     "format": "prettier --write .",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "gen:types": "cargo test --manifest-path src-tauri/Cargo.toml export_bindings"
+    "gen:types": "cargo test --manifest-path src-tauri/Cargo.toml export_bindings",
+    "version:check": "node scripts/version.mjs check",
+    "version:bump": "node scripts/version.mjs bump",
+    "docs:check": "node scripts/check-links.mjs"
   },
   "dependencies": {
     "@fontsource-variable/geist": "^5.3.0",

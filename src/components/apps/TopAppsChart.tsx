@@ -4,7 +4,7 @@ import "uplot/dist/uPlot.min.css";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { formatAxisRate, formatRate } from "@/lib/format";
 import { selectStackedChartData, useAppsStore } from "@/store/appsStore";
-import { useNetworkStore } from "@/store/networkStore";
+import { useSettingsStore } from "@/store/settingsStore";
 
 const CHART_HEIGHT = 220;
 const ROLLING_WINDOW_SECS = 120;
@@ -61,7 +61,7 @@ export function TopAppsChart() {
 
   const chartHistory = useAppsStore((state) => state.chartHistory);
   const latestTick = useAppsStore((state) => state.latestTick);
-  const theme = useNetworkStore((state) => state.settings.theme);
+  const theme = useSettingsStore((state) => state.settings.theme);
 
   const stacked = selectStackedChartData({
     latestTick,

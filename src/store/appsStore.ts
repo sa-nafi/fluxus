@@ -1,5 +1,7 @@
 import { create } from "zustand";
-import { STALE_THRESHOLD_MS, useNetworkStore } from "@/store/networkStore";
+import { setAppsScope } from "@/lib/tauri";
+import { ALL_INTERFACES_KEY, STALE_THRESHOLD_MS } from "@/store/networkStore";
+import { useSettingsStore } from "@/store/settingsStore";
 import type { AppSample } from "@/types/generated/AppSample";
 import type { AppsTick } from "@/types/generated/AppsTick";
 
@@ -58,6 +60,9 @@ export interface StackedChartData {
 
 export interface AppsState {
   latestTick: AppsTick | null;
+  lastTickInterface: string | null;
+  selectedInterface: string;
+  scopeInitialized: boolean;
   status: AppsStatus;
   lastTickAtMs: number | null;
   sparklines: Record<string, AppSparklineHistory>;
@@ -72,6 +77,8 @@ export interface AppsState {
   expandedAppIds: Record<string, boolean>;
   frozenOrder: string[] | null;
   pushTick: (tick: AppsTick, receivedAtMs?: number) => void;
+  initScopeFromLive: (liveInterface: string) => void;
+  setSelectedInterface: (iface: string) => void;
   setSort: (column: AppSortColumn, direction?: SortDirection) => void;
   setSearch: (search: string) => void;
   setHideIdle: (hideIdle: boolean) => void;
@@ -216,6 +223,9 @@ function computeSortedAppIds(
 
 const INITIAL_STATE = {
   latestTick: null as AppsTick | null,
+  lastTickInterface: null as string | null,
+  selectedInterface: ALL_INTERFACES_KEY,
+  scopeInitialized: false,
   status: "connecting" as AppsStatus,
   lastTickAtMs: null as number | null,
   sparklines: {} as Record<string, AppSparklineHistory>,
@@ -231,7 +241,7 @@ const INITIAL_STATE = {
   frozenOrder: null as string[] | null,
 };
 
-export const useAppsStore = create<AppsState>()((set) => ({
+export const useAppsStore = create<AppsState>()((set, get) => ({
   ...INITIAL_STATE,
 
   pushTick: (tick, receivedAtMs = Date.now()) => {
@@ -244,12 +254,17 @@ export const useAppsStore = create<AppsState>()((set) => ({
       if (state.status === "unavailable") {
         return state;
       }
-      if (state.latestTick?.timestampMs === tick.timestampMs) {
+      const scopeChanged =
+        state.latestTick !== null && state.lastTickInterface !== tick.interface;
+      if (state.latestTick?.timestampMs === tick.timestampMs && !scopeChanged) {
         return state;
       }
 
+      const baseSparklines = scopeChanged ? {} : state.sparklines;
+      const baseChartHistory = scopeChanged ? [] : state.chartHistory;
+
       const nextSparklines: Record<string, AppSparklineHistory> = {};
-      for (const [id, entry] of Object.entries(state.sparklines)) {
+      for (const [id, entry] of Object.entries(baseSparklines)) {
         if (receivedAtMs - entry.lastSeenAtMs <= SPARKLINE_EVICT_MS) {
           nextSparklines[id] = entry;
         }
@@ -284,12 +299,12 @@ export const useAppsStore = create<AppsState>()((set) => ({
         byApp,
       };
       const chartStart =
-        state.chartHistory.length >= MAX_CHART_SAMPLES
-          ? state.chartHistory.length - MAX_CHART_SAMPLES + 1
+        baseChartHistory.length >= MAX_CHART_SAMPLES
+          ? baseChartHistory.length - MAX_CHART_SAMPLES + 1
           : 0;
 
       // Append any newly discovered apps to frozenOrder so existing rows stay put.
-      let nextFrozenOrder = state.frozenOrder;
+      let nextFrozenOrder = scopeChanged ? null : state.frozenOrder;
       if (nextFrozenOrder !== null) {
         const known = new Set(nextFrozenOrder);
         const newcomers = tick.apps
@@ -302,15 +317,42 @@ export const useAppsStore = create<AppsState>()((set) => ({
 
       return {
         latestTick: tick,
+        lastTickInterface: tick.interface,
         status: "live",
         lastTickAtMs: receivedAtMs,
         sparklines: nextSparklines,
-        chartHistory: [
-          ...state.chartHistory.slice(chartStart),
-          nextChartSample,
-        ],
+        chartHistory: [...baseChartHistory.slice(chartStart), nextChartSample],
         frozenOrder: nextFrozenOrder,
       };
+    });
+  },
+
+  initScopeFromLive: (liveInterface) => {
+    if (get().scopeInitialized) {
+      return;
+    }
+    const normalized = liveInterface || ALL_INTERFACES_KEY;
+    set({ selectedInterface: normalized, scopeInitialized: true });
+    if (normalized !== ALL_INTERFACES_KEY) {
+      void setAppsScope(normalized).catch((err: unknown) => {
+        console.error("Failed to initialize apps scope:", err);
+      });
+    }
+  },
+
+  setSelectedInterface: (iface) => {
+    const normalized = iface || ALL_INTERFACES_KEY;
+    set({
+      selectedInterface: normalized,
+      scopeInitialized: true,
+      sparklines: {},
+      chartHistory: [],
+      frozenOrder: null,
+    });
+    void setAppsScope(
+      normalized === ALL_INTERFACES_KEY ? null : normalized,
+    ).catch((err: unknown) => {
+      console.error("Failed to set apps scope:", err);
     });
   },
 
@@ -405,7 +447,7 @@ export const useAppsStore = create<AppsState>()((set) => ({
         return state;
       }
       const sampleIntervalMs =
-        useNetworkStore.getState().settings.sampleIntervalMs;
+        useSettingsStore.getState().settings.sampleIntervalMs;
       const threshold = Math.max(STALE_THRESHOLD_MS, sampleIntervalMs * 2);
       if (nowMs - state.lastTickAtMs <= threshold) {
         return state;

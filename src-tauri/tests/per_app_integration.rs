@@ -154,7 +154,7 @@ fn per_app_engine_multi_tick_and_persistence() {
     writer.shutdown();
 
     let total = db
-        .apps_range_total(0, (ts_base + 3_600) * 1_000)
+        .apps_range_total(0, (ts_base + 3_600) * 1_000, None)
         .expect("apps range total");
     assert_eq!(
         total,
@@ -165,7 +165,7 @@ fn per_app_engine_multi_tick_and_persistence() {
     );
 
     let top = db
-        .top_apps(0, (ts_base + 3_600) * 1_000, 10)
+        .top_apps(0, (ts_base + 3_600) * 1_000, 10, None)
         .expect("top apps");
     assert_eq!(top.len(), 2);
     assert_eq!(top[0].name, "Firefox");

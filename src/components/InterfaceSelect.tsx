@@ -12,10 +12,29 @@ import { ALL_INTERFACES_KEY, useNetworkStore } from "@/store/networkStore";
 
 const EMPTY_NAMES: string[] = [];
 
+interface InterfaceSelectProps {
+  /** Controlled interface value (`"all"` for aggregate). Defaults to Live store selection. */
+  value?: string;
+  /** Controlled change handler. Defaults to Live store `selectInterface`. */
+  onValueChange?: (value: string) => void;
+  /** Additional interface names (e.g. historical interfaces) to merge into options. */
+  extraInterfaces?: string[];
+  /** Accessible label for the select trigger. */
+  ariaLabel?: string;
+  /** Optional width/class override for the trigger. */
+  className?: string;
+}
+
 /** Dropdown selector for choosing `"all"` (aggregate) or a specific network interface. */
-export function InterfaceSelect() {
-  const selectedInterface = useNetworkStore((state) => state.selectedInterface);
-  const selectInterface = useNetworkStore((state) => state.selectInterface);
+export function InterfaceSelect({
+  value,
+  onValueChange,
+  extraInterfaces = EMPTY_NAMES,
+  ariaLabel = "Network interface",
+  className = "w-48 bg-background",
+}: InterfaceSelectProps = {}) {
+  const storeSelected = useNetworkStore((state) => state.selectedInterface);
+  const storeSelect = useNetworkStore((state) => state.selectInterface);
   const tickInterfaces = useNetworkStore(
     useShallow(
       (state) => state.latestTick?.interfaces.map((i) => i.name) ?? EMPTY_NAMES,
@@ -41,16 +60,20 @@ export function InterfaceSelect() {
   }, []);
 
   const options = useMemo(() => {
-    const merged = new Set<string>([...initialInterfaces, ...tickInterfaces]);
+    const merged = new Set<string>([
+      ...initialInterfaces,
+      ...tickInterfaces,
+      ...extraInterfaces,
+    ]);
     return Array.from(merged).sort();
-  }, [initialInterfaces, tickInterfaces]);
+  }, [extraInterfaces, initialInterfaces, tickInterfaces]);
+
+  const activeValue = value ?? storeSelected;
+  const handleChange = onValueChange ?? storeSelect;
 
   return (
-    <Select value={selectedInterface} onValueChange={selectInterface}>
-      <SelectTrigger
-        aria-label="Network interface"
-        className="w-48 bg-background"
-      >
+    <Select value={activeValue} onValueChange={handleChange}>
+      <SelectTrigger aria-label={ariaLabel} className={className}>
         <SelectValue placeholder="All interfaces" />
       </SelectTrigger>
       <SelectContent position="popper">

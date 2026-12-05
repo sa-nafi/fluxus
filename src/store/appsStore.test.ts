@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   IDLE_SESSION_THRESHOLD_BYTES,
   MAX_SPARKLINE_SAMPLES,
@@ -9,6 +9,12 @@ import {
 } from "@/store/appsStore";
 import type { AppSample } from "@/types/generated/AppSample";
 import type { AppsTick } from "@/types/generated/AppsTick";
+
+const mockSetAppsScope = vi.fn().mockResolvedValue(undefined);
+
+vi.mock("@/lib/tauri", () => ({
+  setAppsScope: (...args: unknown[]) => mockSetAppsScope(...args),
+}));
 
 function makeApp(overrides: Partial<AppSample> & { appId: string }): AppSample {
   return {
@@ -29,9 +35,11 @@ function makeTick(
   timestampMs: number,
   apps: AppSample[],
   other = { rxBytesPerSec: 50, txBytesPerSec: 10 },
+  iface: string | null = null,
 ): AppsTick {
   return {
     timestampMs,
+    interface: iface,
     apps,
     other,
     stats: {
@@ -44,6 +52,7 @@ function makeTick(
 
 describe("appsStore", () => {
   beforeEach(() => {
+    vi.clearAllMocks();
     useAppsStore.getState().reset();
   });
 
@@ -255,5 +264,58 @@ describe("appsStore", () => {
 
     // Raw stored tick remains untouched
     expect(state.latestTick!.apps[0].rxBytesPerSec).toBe(600);
+  });
+
+  it("initializes scope from Live selection, switches independently, and resets charts on scope change", () => {
+    const store = useAppsStore.getState();
+
+    // First initialization copies Live interface when non-default
+    store.initScopeFromLive("eth0");
+    expect(useAppsStore.getState().selectedInterface).toBe("eth0");
+    expect(useAppsStore.getState().scopeInitialized).toBe(true);
+    expect(mockSetAppsScope).toHaveBeenCalledWith("eth0");
+
+    // Subsequent initScopeFromLive calls do not overwrite independent selection
+    store.initScopeFromLive("wlan0");
+    expect(useAppsStore.getState().selectedInterface).toBe("eth0");
+    expect(mockSetAppsScope).toHaveBeenCalledTimes(1);
+
+    // Accumulate samples under eth0
+    store.pushTick(
+      makeTick(
+        1_000,
+        [makeApp({ appId: "/usr/bin/curl", rxBytesPerSec: 500 })],
+        { rxBytesPerSec: 20, txBytesPerSec: 5 },
+        "eth0",
+      ),
+      1_000,
+    );
+    expect(useAppsStore.getState().chartHistory).toHaveLength(1);
+    expect(
+      useAppsStore.getState().sparklines["/usr/bin/curl"].samples,
+    ).toHaveLength(1);
+
+    // Incoming tick for a different interface resets chart/sparkline history
+    store.pushTick(
+      makeTick(
+        2_000,
+        [makeApp({ appId: "/usr/bin/curl", rxBytesPerSec: 200 })],
+        { rxBytesPerSec: 10, txBytesPerSec: 0 },
+        "wlan0",
+      ),
+      2_000,
+    );
+    expect(useAppsStore.getState().lastTickInterface).toBe("wlan0");
+    expect(useAppsStore.getState().chartHistory).toHaveLength(1);
+    expect(useAppsStore.getState().sparklines["/usr/bin/curl"].samples).toEqual(
+      [{ rx: 200, tx: 0 }],
+    );
+
+    // Switching back to "all" resets chart state and notifies backend with null
+    store.setSelectedInterface("all");
+    expect(useAppsStore.getState().selectedInterface).toBe("all");
+    expect(useAppsStore.getState().chartHistory).toEqual([]);
+    expect(useAppsStore.getState().sparklines).toEqual({});
+    expect(mockSetAppsScope).toHaveBeenLastCalledWith(null);
   });
 });

@@ -1,8 +1,9 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Activity, AlertTriangle, Info, X } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { AppsTable } from "@/components/apps/AppsTable";
 import { TopAppsChart } from "@/components/apps/TopAppsChart";
+import { InterfaceSelect } from "@/components/InterfaceSelect";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import {
@@ -13,9 +14,12 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Skeleton } from "@/components/ui/skeleton";
-import { updateSettings } from "@/lib/tauri";
 import { useAppsStore } from "@/store/appsStore";
-import { ALL_INTERFACES_KEY, useNetworkStore } from "@/store/networkStore";
+import { useNetworkStore } from "@/store/networkStore";
+import {
+  APPS_LIMITATIONS_BANNER_ID,
+  useSettingsStore,
+} from "@/store/settingsStore";
 
 function AppsLoadingSkeleton() {
   return (
@@ -43,34 +47,58 @@ function AppsLoadingSkeleton() {
   );
 }
 
+interface AppsViewProps {
+  /** Whether the Apps tab is currently visible (used to seed initial scope from Live tab). */
+  isActive?: boolean;
+  /** Optional callback to jump to Connections tab pre-filtered to `appId`. */
+  onViewConnections?: (appId: string) => void;
+}
+
 /**
- * Live Per-App bandwidth tab displaying a dismissible limitations banner,
+ * Live Per-App bandwidth tab displaying an interface scope selector, dismissible limitations banner,
  * top-5 stacked throughput chart, and interactive stable-order app table.
  */
-export function AppsView() {
-  const { status, latestTick } = useAppsStore(
+export function AppsView({
+  isActive = true,
+  onViewConnections,
+}: AppsViewProps) {
+  const {
+    status,
+    latestTick,
+    selectedInterface,
+    scopeInitialized,
+    initScopeFromLive,
+    setSelectedInterface,
+  } = useAppsStore(
     useShallow((state) => ({
       status: state.status,
       latestTick: state.latestTick,
-    })),
-  );
-  const { settings, setSettings, selectedInterface } = useNetworkStore(
-    useShallow((state) => ({
-      settings: state.settings,
-      setSettings: state.setSettings,
       selectedInterface: state.selectedInterface,
+      scopeInitialized: state.scopeInitialized,
+      initScopeFromLive: state.initScopeFromLive,
+      setSelectedInterface: state.setSelectedInterface,
     })),
   );
+  const { dismissedBanners, dismissBanner } = useSettingsStore(
+    useShallow((state) => ({
+      dismissedBanners: state.settings.dismissedBanners,
+      dismissBanner: state.dismissBanner,
+    })),
+  );
+  const bannerDismissed = dismissedBanners.includes(APPS_LIMITATIONS_BANNER_ID);
   const [limitsOpen, setLimitsOpen] = useState(false);
 
+  useEffect(() => {
+    if (isActive && !scopeInitialized) {
+      initScopeFromLive(useNetworkStore.getState().selectedInterface);
+    }
+  }, [initScopeFromLive, isActive, scopeInitialized]);
+
   async function handleDismissBanner() {
-    const next = { ...settings, appsBannerDismissed: true };
-    setSettings(next);
     try {
-      const saved = await updateSettings(next);
-      setSettings(saved);
+      await dismissBanner(APPS_LIMITATIONS_BANNER_ID);
     } catch {
-      // Non-fatal: keep dismissed locally for this session if settings write fails.
+      // Non-fatal: surface cleanly without disrupting the Apps view.
     }
   }
 
@@ -83,7 +111,25 @@ export function AppsView() {
 
   return (
     <div className="space-y-4">
-      {!settings.appsBannerDismissed && (
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border/70 bg-muted/20 px-4 py-2.5">
+        <div className="flex items-center gap-2.5">
+          <span className="text-xs font-medium text-foreground">
+            Interface scope
+          </span>
+          <InterfaceSelect
+            value={selectedInterface}
+            onValueChange={setSelectedInterface}
+            ariaLabel="Per-app interface"
+            className="h-8 w-44 bg-background"
+          />
+        </div>
+        <p className="text-xs text-muted-foreground">
+          Matched by each socket&apos;s local IP address (approximate on
+          VPN/tunnel or policy-routed hosts).
+        </p>
+      </div>
+
+      {!bannerDismissed && (
         <div
           role="note"
           className="flex items-start justify-between gap-3 rounded-lg border border-border bg-muted/40 px-4 py-3 text-sm"
@@ -116,23 +162,6 @@ export function AppsView() {
           >
             <X aria-hidden="true" className="size-4" />
           </Button>
-        </div>
-      )}
-
-      {selectedInterface !== ALL_INTERFACES_KEY && (
-        <div
-          role="status"
-          className="flex items-center gap-2 rounded-md border border-border/70 bg-muted/20 px-3.5 py-2 text-xs text-muted-foreground"
-        >
-          <Info aria-hidden="true" className="size-3.5 shrink-0" />
-          <span>
-            Per-app stats are host-wide across non-loopback interfaces (the Live
-            tab is currently filtered to{" "}
-            <strong className="font-medium text-foreground">
-              {selectedInterface}
-            </strong>
-            ).
-          </span>
         </div>
       )}
 
@@ -177,8 +206,9 @@ export function AppsView() {
           </CardHeader>
           <CardContent>
             <p className="text-sm text-muted-foreground">
-              No active TCP socket traffic has been observed yet. Keep Fluxus
-              running or generate network activity to populate per-app stats.
+              {selectedInterface === "all"
+                ? "No active TCP socket traffic has been observed yet. Keep Fluxus running or generate network activity to populate per-app stats."
+                : `No active TCP socket traffic attributed to ${selectedInterface} yet.`}
             </p>
           </CardContent>
         </Card>
@@ -187,7 +217,7 @@ export function AppsView() {
       {status !== "unavailable" && hasTick && hasTraffic && (
         <>
           <TopAppsChart />
-          <AppsTable />
+          <AppsTable onViewConnections={onViewConnections} />
         </>
       )}
 
@@ -220,10 +250,14 @@ export function AppsView() {
               disappear before the next dump and roll into <em>Other</em>.
             </li>
             <li>
-              <strong className="text-foreground">Host-wide scope:</strong>{" "}
-              Per-app statistics always aggregate non-loopback traffic across
-              all active interfaces regardless of the Live tab&apos;s interface
-              filter.
+              <strong className="text-foreground">
+                Local-address interface approximation:
+              </strong>{" "}
+              Interface attribution matches each socket&apos;s local IP address
+              to an interface. VPN/tunnel sockets are attributed to the tunnel
+              interface (not the physical NIC), policy routing can send packets
+              via another NIC, and unmatched addresses appear under{" "}
+              <code>unknown</code>.
             </li>
           </ul>
         </DialogContent>

@@ -13,6 +13,10 @@ bucketStart: number,
  */
 appId: string, 
 /**
+ * Network interface name (`"*"` for legacy v0.2.0 rows recorded prior to interface tracking).
+ */
+interface: string, 
+/**
  * Application display name.
  */
 name: string, 

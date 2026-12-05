@@ -9,6 +9,8 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { defaultExportFilename } from "@/lib/history";
 import { saveExportDialog, writeExportFile } from "@/lib/tauri";
+import { useHistoryStore } from "@/store/historyStore";
+import { ALL_INTERFACES_KEY } from "@/store/networkStore";
 import type { ExportFormat } from "@/types/generated/ExportFormat";
 import type { ExportScope } from "@/types/generated/ExportScope";
 
@@ -35,7 +37,12 @@ export function ExportButton() {
       if (!path) {
         return;
       }
-      await writeExportFile(path, format, scope);
+      const appInterface = useHistoryStore.getState().appInterface;
+      const ifaceFilter =
+        scope === "apps" && appInterface !== ALL_INTERFACES_KEY
+          ? appInterface
+          : null;
+      await writeExportFile(path, format, scope, ifaceFilter);
       setFeedback({
         kind: "success",
         message: `Exported ${scope === "apps" ? "per-app " : ""}${format.toUpperCase()}`,
