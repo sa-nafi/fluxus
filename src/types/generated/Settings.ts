@@ -67,4 +67,8 @@ dataCaps: Array<DataCap>,
 /**
  * Configured real-time throughput alert rules (evaluated per tick; max 20).
  */
-alertRules: Array<AlertRule>, };
+alertRules: Array<AlertRule>, 
+/**
+ * Whether opt-in reverse DNS hostname lookup is enabled in the Connections view (off by default).
+ */
+reverseDnsEnabled: boolean, };

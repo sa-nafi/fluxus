@@ -5,6 +5,8 @@ import type { AlertRecord } from "@/types/generated/AlertRecord";
 import type { AppUsage } from "@/types/generated/AppUsage";
 import type { AppsTick } from "@/types/generated/AppsTick";
 import type { CapStatus } from "@/types/generated/CapStatus";
+import type { ConnectionFilter } from "@/types/generated/ConnectionFilter";
+import type { ConnectionPage } from "@/types/generated/ConnectionPage";
 import type { DayUsage } from "@/types/generated/DayUsage";
 import type { DbInfo } from "@/types/generated/DbInfo";
 import type { DiagnosticsInfo } from "@/types/generated/DiagnosticsInfo";
@@ -353,4 +355,11 @@ export function onCapsUpdate(
 /** Subscribes to `"fluxus://alert"` events. */
 export function onAlert(cb: (alert: AlertRecord) => void): Promise<UnlistenFn> {
   return listen<AlertRecord>(FLUXUS_ALERT_EVENT, (event) => cb(event.payload));
+}
+
+/** Fetches an on-demand, bounded page of live TCP connections (never persisted or exported). */
+export function getConnections(
+  filter: ConnectionFilter = {},
+): Promise<ConnectionPage> {
+  return invoke<ConnectionPage>("get_connections", { filter });
 }

@@ -314,6 +314,43 @@ export function GeneralSettingsSection({
               </Button>
             </div>
           </div>
+
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div className="space-y-1">
+              <p className="text-sm font-medium">Reverse DNS lookups</p>
+              <p className="text-xs text-muted-foreground">
+                Resolve remote IP addresses to hostnames in the Connections tab.
+                Enabling this makes Fluxus send DNS queries to your system
+                resolver; hostnames are never saved or exported.
+              </p>
+            </div>
+            <div
+              role="group"
+              aria-label="Reverse DNS lookups"
+              className="inline-flex gap-1.5"
+            >
+              <Button
+                type="button"
+                size="sm"
+                disabled={updating}
+                variant={settings.reverseDnsEnabled ? "default" : "outline"}
+                aria-pressed={settings.reverseDnsEnabled}
+                onClick={() => handlePatch({ reverseDnsEnabled: true })}
+              >
+                On
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                disabled={updating}
+                variant={!settings.reverseDnsEnabled ? "default" : "outline"}
+                aria-pressed={!settings.reverseDnsEnabled}
+                onClick={() => handlePatch({ reverseDnsEnabled: false })}
+              >
+                Off
+              </Button>
+            </div>
+          </div>
         </div>
 
         {lastAdjusted.length > 0 && (

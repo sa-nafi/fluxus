@@ -3,6 +3,7 @@ import { Settings as SettingsIcon } from "lucide-react";
 import { AlertToaster } from "@/components/AlertToaster";
 import { AlertsPopover } from "@/components/AlertsPopover";
 import { AppsView } from "@/components/apps/AppsView";
+import { ConnectionsView } from "@/components/connections/ConnectionsView";
 import { Dashboard } from "@/components/Dashboard";
 import { HistoryView } from "@/components/history/HistoryView";
 import { InterfaceSelect } from "@/components/InterfaceSelect";
@@ -13,8 +14,9 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useAlertsFeed } from "@/hooks/useAlertsFeed";
 import { useAppsFeed } from "@/hooks/useAppsFeed";
 import { useNetworkFeed } from "@/hooks/useNetworkFeed";
+import { useConnectionsStore } from "@/store/connectionsStore";
 
-type AppTab = "live" | "apps" | "history" | "settings";
+type AppTab = "live" | "apps" | "connections" | "history" | "settings";
 
 function App() {
   useNetworkFeed();
@@ -29,6 +31,7 @@ function App() {
         if (
           value === "live" ||
           value === "apps" ||
+          value === "connections" ||
           value === "history" ||
           value === "settings"
         ) {
@@ -48,6 +51,7 @@ function App() {
             <TabsList aria-label="Dashboard views">
               <TabsTrigger value="live">Live</TabsTrigger>
               <TabsTrigger value="apps">Apps</TabsTrigger>
+              <TabsTrigger value="connections">Connections</TabsTrigger>
               <TabsTrigger value="history">History</TabsTrigger>
               <TabsTrigger value="settings" className="gap-1.5">
                 <SettingsIcon aria-hidden="true" className="size-3.5" />
@@ -73,7 +77,16 @@ function App() {
           forceMount
           className="data-[state=inactive]:hidden"
         >
-          <AppsView isActive={activeTab === "apps"} />
+          <AppsView
+            isActive={activeTab === "apps"}
+            onViewConnections={(appId) => {
+              useConnectionsStore.getState().setAppId(appId);
+              setActiveTab("connections");
+            }}
+          />
+        </TabsContent>
+        <TabsContent value="connections">
+          <ConnectionsView isActive={activeTab === "connections"} />
         </TabsContent>
         <TabsContent value="history">
           <HistoryView isActive={activeTab === "history"} />

@@ -11,6 +11,7 @@ import {
   ChevronDown,
   ChevronRight,
   Info,
+  Network,
   Pause,
   Play,
   Search,
@@ -96,7 +97,13 @@ const SparklineSvg = memo(function SparklineSvg({
   );
 });
 
-function ExpandedAppDetails({ app }: { app: AppSample }) {
+function ExpandedAppDetails({
+  app,
+  onViewConnections,
+}: {
+  app: AppSample;
+  onViewConnections?: (appId: string) => void;
+}) {
   const [allTime, setAllTime] = useState<{
     status: "loading" | "ready" | "unavailable";
     total: TotalUsage | null;
@@ -158,6 +165,19 @@ function ExpandedAppDetails({ app }: { app: AppSample }) {
             `${formatBytes(allTime.total.rxBytes)} down · ${formatBytes(allTime.total.txBytes)} up`}
         </div>
       </div>
+      {onViewConnections && (
+        <div className="sm:col-span-2 lg:col-span-4">
+          <Button
+            type="button"
+            size="xs"
+            variant="outline"
+            onClick={() => onViewConnections(app.appId)}
+          >
+            <Network aria-hidden="true" className="size-3.5" />
+            View connections
+          </Button>
+        </div>
+      )}
     </div>
   );
 }
@@ -208,11 +228,16 @@ const COLUMN_MAP: Record<string, AppSortColumn | undefined> = {
   connectionCount: "connections",
 };
 
+interface AppsTableProps {
+  /** Optional callback to open Connections tab pre-filtered to `appId`. */
+  onViewConnections?: (appId: string) => void;
+}
+
 /**
  * Interactive per-application bandwidth table built on TanStack Table with
  * freeze-on-hover/expand stability, expandable details, and pinned Other footer.
  */
-export function AppsTable() {
+export function AppsTable({ onViewConnections }: AppsTableProps = {}) {
   const {
     latestTick,
     sparklines,
@@ -614,7 +639,10 @@ export function AppsTable() {
                       {isExpanded && (
                         <tr className="border-b border-border/60">
                           <td colSpan={columns.length} className="p-0">
-                            <ExpandedAppDetails app={row.original.app} />
+                            <ExpandedAppDetails
+                              app={row.original.app}
+                              onViewConnections={onViewConnections}
+                            />
                           </td>
                         </tr>
                       )}

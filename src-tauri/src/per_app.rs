@@ -1,13 +1,16 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::net::IpAddr;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::app_identity::{AppIdentity, AppIdentityResolver, DesktopIndexStore, FallbackIdentity};
 use crate::ifaddrs::IfAddrMap;
 use crate::models::{
-    AggregateSample, AppSample, AppsTick, CollectionStats, NetworkTick, OtherTraffic,
+    AggregateSample, AppSample, AppsTick, CollectionStats, ListeningPortInfo, NetworkTick,
+    OtherTraffic,
 };
 use crate::procmap::{PidKey, ProcMap};
-use crate::sockdiag::{SocketStat, is_loopback};
+use crate::services;
+use crate::sockdiag::{Family, ListeningSocket, SocketStat, is_loopback};
 
 const INET_DIAG_NOCOOKIE: u64 = u64::MAX;
 const DEFAULT_MAX_APPS: usize = 100;
@@ -171,6 +174,42 @@ impl SocketKey {
 struct SocketCounters {
     rx_bytes: u64,
     tx_bytes: u64,
+    session_rx: u64,
+    session_tx: u64,
+    first_seen: Instant,
+}
+
+/// Live per-socket snapshot retained in memory for the on-demand Connection Inspector.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrackedConnection {
+    /// Stable kernel socket cookie (or fallback inode key).
+    pub cookie: String,
+    /// Owning application identifier.
+    pub app_id: String,
+    /// Owning application display name.
+    pub app_name: String,
+    /// IP family (`"ipv4"` or `"ipv6"`).
+    pub family: &'static str,
+    /// TCP state label (e.g. `"ESTABLISHED"`).
+    pub state: &'static str,
+    /// Local IP address.
+    pub local_addr: IpAddr,
+    /// Local TCP port.
+    pub local_port: u16,
+    /// Remote peer IP address.
+    pub remote_addr: IpAddr,
+    /// Remote peer TCP port.
+    pub remote_port: u16,
+    /// Current receive rate in bytes per second.
+    pub rx_bytes_per_sec: f64,
+    /// Current transmit rate in bytes per second.
+    pub tx_bytes_per_sec: f64,
+    /// Cumulative received bytes since first seen by Fluxus.
+    pub rx_bytes: u64,
+    /// Cumulative transmitted bytes since first seen by Fluxus.
+    pub tx_bytes: u64,
+    /// Seconds elapsed since Fluxus first observed this socket.
+    pub age_secs: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -235,6 +274,7 @@ pub struct PerAppEngine {
     apps: HashMap<String, AppSessionState>,
     last_tick: Option<Instant>,
     last_projection: Option<LastTickProjection>,
+    last_connections: Vec<TrackedConnection>,
 }
 
 impl PerAppEngine {
@@ -289,6 +329,11 @@ impl PerAppEngine {
         if let Some(proj) = &mut self.last_projection {
             proj.collection_ms = collection_ms;
         }
+    }
+
+    /// Returns the most recent tracked connections sorted by total rate desc, then total bytes desc.
+    pub fn last_connections(&self) -> &[TrackedConnection] {
+        &self.last_connections
     }
 
     /// Updates whether loopback-only TCP sockets are excluded.
@@ -351,6 +396,31 @@ impl PerAppEngine {
         now: Instant,
         max_gap: Option<Duration>,
     ) -> (AppsTick, Vec<AppDelta>) {
+        let (tick, deltas, _) = self.update_with_ifaddrs_and_listening(
+            sockets,
+            &[],
+            resolver,
+            ifaddrs,
+            iface_rates,
+            now,
+            max_gap,
+        );
+        (tick, deltas)
+    }
+
+    /// Computes a per-`(app, interface)` update and resolves `listening` sockets in a single
+    /// `resolver.resolve_inodes` pass so active and listening inodes never evict each other.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_with_ifaddrs_and_listening(
+        &mut self,
+        sockets: Vec<SocketStat>,
+        listening: &[ListeningSocket],
+        resolver: &mut impl SocketResolver,
+        ifaddrs: &IfAddrMap,
+        iface_rates: &InterfaceRates,
+        now: Instant,
+        max_gap: Option<Duration>,
+    ) -> (AppsTick, Vec<AppDelta>, Vec<ListeningPortInfo>) {
         let elapsed = self
             .last_tick
             .map(|prev| now.saturating_duration_since(prev));
@@ -374,18 +444,25 @@ impl PerAppEngine {
             .filter(|stat| !(self.config.exclude_loopback && is_loopback(stat)))
             .collect();
 
-        let inodes: HashSet<u32> = filtered
+        let mut inodes: HashSet<u32> = filtered
             .iter()
             .filter_map(|stat| (stat.inode != 0).then_some(stat.inode))
             .collect();
+        for s in listening {
+            if s.inode != 0 {
+                inodes.insert(s.inode);
+            }
+        }
         let inode_to_pid = resolver.resolve_inodes(&inodes);
         let live_pids: HashSet<PidKey> = inode_to_pid.values().copied().collect();
+        let listening_ports = resolve_listening_from_map(listening, &inode_to_pid, resolver);
 
         let mut next_previous = HashMap::with_capacity(filtered.len());
         let mut by_app_iface: HashMap<(String, String), TickAppIfaceAccum> = HashMap::new();
         let mut active_app_ids: HashSet<String> = HashSet::new();
+        let mut connections = Vec::with_capacity(filtered.len());
 
-        for stat in filtered {
+        for (anon_idx, stat) in filtered.into_iter().enumerate() {
             let key = SocketKey::from_stat(&stat);
             if let Some(socket_key) = key
                 && next_previous.contains_key(&socket_key)
@@ -394,28 +471,47 @@ impl PerAppEngine {
                 continue;
             }
 
-            let (rx_delta, tx_delta) = match key {
+            let (rx_delta, tx_delta, session_rx, session_tx, first_seen) = match key {
                 Some(socket_key) => {
+                    let (rx_d, tx_d, s_rx, s_tx, seen_at) = if is_baseline_tick {
+                        if let Some(prev) = self.previous_sockets.get(&socket_key) {
+                            (0, 0, prev.session_rx, prev.session_tx, prev.first_seen)
+                        } else {
+                            (0, 0, 0, 0, now)
+                        }
+                    } else if let Some(prev) = self.previous_sockets.get(&socket_key) {
+                        let rx_d = stat.bytes_received.saturating_sub(prev.rx_bytes);
+                        let tx_d = stat.bytes_sent_acked.saturating_sub(prev.tx_bytes);
+                        (
+                            rx_d,
+                            tx_d,
+                            prev.session_rx.saturating_add(rx_d),
+                            prev.session_tx.saturating_add(tx_d),
+                            prev.first_seen,
+                        )
+                    } else {
+                        // Socket born after polling started: attribute its full initial counters.
+                        (
+                            stat.bytes_received,
+                            stat.bytes_sent_acked,
+                            stat.bytes_received,
+                            stat.bytes_sent_acked,
+                            now,
+                        )
+                    };
                     next_previous.insert(
                         socket_key,
                         SocketCounters {
                             rx_bytes: stat.bytes_received,
                             tx_bytes: stat.bytes_sent_acked,
+                            session_rx: s_rx,
+                            session_tx: s_tx,
+                            first_seen: seen_at,
                         },
                     );
-                    if is_baseline_tick {
-                        (0, 0)
-                    } else if let Some(prev) = self.previous_sockets.get(&socket_key) {
-                        (
-                            stat.bytes_received.saturating_sub(prev.rx_bytes),
-                            stat.bytes_sent_acked.saturating_sub(prev.tx_bytes),
-                        )
-                    } else {
-                        // Socket born after polling started: attribute its full initial counters.
-                        (stat.bytes_received, stat.bytes_sent_acked)
-                    }
+                    (rx_d, tx_d, s_rx, s_tx, seen_at)
                 }
-                None => (0, 0),
+                None => (0, 0, 0, 0, now),
             };
 
             let interface = ifaddrs.resolve_local(stat.local).to_string();
@@ -434,6 +530,39 @@ impl PerAppEngine {
 
             let (app_id, name, exe_path, attributed) = resolved.into_parts();
             active_app_ids.insert(app_id.clone());
+
+            let (rx_rate, tx_rate) = if is_baseline_tick || elapsed_secs <= 0.0 {
+                (0.0, 0.0)
+            } else {
+                (
+                    rx_delta as f64 / elapsed_secs,
+                    tx_delta as f64 / elapsed_secs,
+                )
+            };
+            let cookie_str = match key {
+                Some(SocketKey::Cookie(c)) => format!("{c:016x}"),
+                Some(SocketKey::Inode(i)) => format!("inode:{i}"),
+                None => format!("anon:{anon_idx}"),
+            };
+            connections.push(TrackedConnection {
+                cookie: cookie_str,
+                app_id: app_id.clone(),
+                app_name: name.clone(),
+                family: match stat.family {
+                    Family::V4 => "ipv4",
+                    Family::V6 => "ipv6",
+                },
+                state: stat.state.as_label(),
+                local_addr: stat.local.ip(),
+                local_port: stat.local.port(),
+                remote_addr: stat.remote.ip(),
+                remote_port: stat.remote.port(),
+                rx_bytes_per_sec: rx_rate,
+                tx_bytes_per_sec: tx_rate,
+                rx_bytes: session_rx,
+                tx_bytes: session_tx,
+                age_secs: now.saturating_duration_since(first_seen).as_secs(),
+            });
 
             by_app_iface
                 .entry((app_id, interface))
@@ -471,6 +600,20 @@ impl PerAppEngine {
                     }
                 });
         }
+
+        connections.sort_by(|a, b| {
+            let rate_cmp = (b.rx_bytes_per_sec + b.tx_bytes_per_sec)
+                .total_cmp(&(a.rx_bytes_per_sec + a.tx_bytes_per_sec));
+            if rate_cmp != std::cmp::Ordering::Equal {
+                return rate_cmp;
+            }
+            let bytes_cmp = (b.rx_bytes + b.tx_bytes).cmp(&(a.rx_bytes + a.tx_bytes));
+            if bytes_cmp != std::cmp::Ordering::Equal {
+                return bytes_cmp;
+            }
+            a.cookie.cmp(&b.cookie)
+        });
+        self.last_connections = connections;
 
         resolver.retain_pids(&live_pids);
 
@@ -561,7 +704,7 @@ impl PerAppEngine {
         self.last_tick = Some(now);
         self.last_projection = Some(projection);
 
-        (tick, deltas)
+        (tick, deltas, listening_ports)
     }
 }
 
@@ -711,6 +854,59 @@ fn sort_and_cap_apps(apps: &mut Vec<AppSample>, max_apps: usize) {
     } else if max_apps == 0 {
         apps.clear();
     }
+}
+
+/// Resolves a slice of kernel [`ListeningSocket`]s into lightweight [`ListeningPortInfo`] items.
+pub fn resolve_listening_sockets<R: SocketResolver>(
+    listening: &[ListeningSocket],
+    resolver: &mut R,
+) -> Vec<ListeningPortInfo> {
+    let inodes: HashSet<u32> = listening
+        .iter()
+        .filter_map(|s| (s.inode != 0).then_some(s.inode))
+        .collect();
+    let inode_to_pid = resolver.resolve_inodes(&inodes);
+    resolve_listening_from_map(listening, &inode_to_pid, resolver)
+}
+
+fn resolve_listening_from_map<R: SocketResolver>(
+    listening: &[ListeningSocket],
+    inode_to_pid: &HashMap<u32, PidKey>,
+    resolver: &mut R,
+) -> Vec<ListeningPortInfo> {
+    let mut out: Vec<ListeningPortInfo> = listening
+        .iter()
+        .map(|s| {
+            let resolved = if s.inode != 0
+                && let Some(&pid_key) = inode_to_pid.get(&s.inode)
+                && let Some(identity) = resolver.resolve_pid(pid_key)
+            {
+                ResolvedGroup::Process(identity)
+            } else {
+                ResolvedGroup::Fallback(resolver.resolve_uid(s.uid))
+            };
+            let (app_id, app_name, _, _) = resolved.into_parts();
+            let port = s.local.port();
+            ListeningPortInfo {
+                app_id,
+                app_name,
+                family: match s.family {
+                    Family::V4 => "ipv4".to_string(),
+                    Family::V6 => "ipv6".to_string(),
+                },
+                local_addr: s.local.ip().to_string(),
+                local_port: port,
+                service_name: services::lookup_tcp_service(port),
+            }
+        })
+        .collect();
+
+    out.sort_by(|a, b| {
+        a.local_port
+            .cmp(&b.local_port)
+            .then_with(|| a.app_name.cmp(&b.app_name))
+    });
+    out
 }
 
 fn current_timestamp_ms() -> u64 {
@@ -1564,5 +1760,138 @@ mod tests {
             .expect("curl preserved");
         assert_eq!(curl_back.session_rx, 4_000);
         assert_eq!(curl_back.session_tx, 800);
+    }
+
+    #[test]
+    fn listening_sockets_do_not_evict_active_inodes_from_rate_limited_procmap() {
+        use std::net::SocketAddr;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct RateLimitedFakeResolver {
+            map: HashMap<u32, PidKey>,
+            cached: HashMap<u32, PidKey>,
+            last_scan: Option<Instant>,
+            now: Instant,
+            calls: AtomicUsize,
+        }
+
+        impl SocketResolver for RateLimitedFakeResolver {
+            fn resolve_inodes(&mut self, inodes: &HashSet<u32>) -> HashMap<u32, PidKey> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                self.cached.retain(|ino, _| inodes.contains(ino));
+                let has_unknown = inodes.iter().any(|ino| !self.cached.contains_key(ino));
+                let scan_allowed = self.last_scan.is_none_or(|t| {
+                    self.now.saturating_duration_since(t) >= Duration::from_secs(2)
+                });
+                if has_unknown && scan_allowed {
+                    for &ino in inodes {
+                        if let Some(&pk) = self.map.get(&ino) {
+                            self.cached.insert(ino, pk);
+                        }
+                    }
+                    self.last_scan = Some(self.now);
+                }
+                inodes
+                    .iter()
+                    .filter_map(|ino| self.cached.get(ino).map(|&pk| (*ino, pk)))
+                    .collect()
+            }
+
+            fn resolve_pid(&mut self, key: PidKey) -> Option<AppIdentity> {
+                Some(AppIdentity {
+                    app_id: format!("/usr/bin/app-{}", key.pid),
+                    name: format!("App{}", key.pid),
+                    exe_path: Some(std::path::PathBuf::from(format!(
+                        "/usr/bin/app-{}",
+                        key.pid
+                    ))),
+                })
+            }
+
+            fn retain_pids(&mut self, _live_pids: &HashSet<PidKey>) {}
+
+            fn resolve_uid(&mut self, uid: u32) -> FallbackIdentity {
+                FallbackIdentity {
+                    app_id: format!("uid:{uid}"),
+                    name: format!("user-{uid}"),
+                    attributed: false,
+                }
+            }
+        }
+
+        let t0 = Instant::now();
+        let mut resolver = RateLimitedFakeResolver {
+            map: HashMap::from([
+                (
+                    1001,
+                    PidKey {
+                        pid: 10,
+                        start_time: 1,
+                    },
+                ),
+                (
+                    2002,
+                    PidKey {
+                        pid: 20,
+                        start_time: 2,
+                    },
+                ),
+            ]),
+            cached: HashMap::new(),
+            last_scan: None,
+            now: t0,
+            calls: AtomicUsize::new(0),
+        };
+        let mut engine = PerAppEngine::new();
+        let ifaddrs = IfAddrMap::default();
+        let rates = InterfaceRates::default();
+        let listening = vec![ListeningSocket {
+            inode: 2002,
+            uid: 1000,
+            family: Family::V4,
+            local: SocketAddr::from(([0, 0, 0, 0], 8080)),
+        }];
+        let active = vec![SocketStat {
+            cookie: 11,
+            inode: 1001,
+            uid: 1000,
+            family: Family::V4,
+            state: crate::sockdiag::TcpState::Established,
+            local: SocketAddr::from(([192, 168, 1, 10], 50000)),
+            remote: SocketAddr::from(([93, 184, 216, 34], 443)),
+            bytes_sent_acked: 1_000,
+            bytes_received: 2_000,
+        }];
+
+        let (tick1, _, ports1) = engine.update_with_ifaddrs_and_listening(
+            active.clone(),
+            &listening,
+            &mut resolver,
+            &ifaddrs,
+            &rates,
+            t0,
+            None,
+        );
+        assert_eq!(resolver.calls.load(Ordering::Relaxed), 1);
+        assert_eq!(ports1.len(), 1);
+        assert_eq!(ports1[0].app_id, "/usr/bin/app-20");
+        assert_eq!(tick1.apps.len(), 1);
+        assert!(tick1.apps[0].attributed);
+        assert_eq!(tick1.apps[0].app_id, "/usr/bin/app-10");
+
+        // Next tick 1s later (< 2s cooldown) keeps active socket attributed!
+        resolver.now = t0 + Duration::from_secs(1);
+        let (tick2, _, _) = engine.update_with_ifaddrs_and_listening(
+            active,
+            &listening,
+            &mut resolver,
+            &ifaddrs,
+            &rates,
+            t0 + Duration::from_secs(1),
+            None,
+        );
+        assert_eq!(tick2.apps.len(), 1);
+        assert!(tick2.apps[0].attributed);
+        assert_eq!(tick2.apps[0].app_id, "/usr/bin/app-10");
     }
 }

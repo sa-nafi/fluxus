@@ -341,6 +341,9 @@ pub struct Settings {
     /// Configured real-time throughput alert rules (evaluated per tick; max 20).
     #[serde(default)]
     pub alert_rules: Vec<AlertRule>,
+    /// Whether opt-in reverse DNS hostname lookup is enabled in the Connections view (off by default).
+    #[serde(default)]
+    pub reverse_dns_enabled: bool,
 }
 
 impl Default for Settings {
@@ -361,6 +364,7 @@ impl Default for Settings {
             week_start: WeekStart::default(),
             data_caps: Vec::new(),
             alert_rules: Vec::new(),
+            reverse_dns_enabled: false,
         }
     }
 }
@@ -401,6 +405,8 @@ pub struct SettingsPatch {
     pub data_caps: Option<Vec<DataCap>>,
     /// Updated list of configured rate alert rules.
     pub alert_rules: Option<Vec<AlertRule>>,
+    /// Updated opt-in reverse DNS setting.
+    pub reverse_dns_enabled: Option<bool>,
 }
 
 /// First day of the week used for weekly data caps.
@@ -894,5 +900,105 @@ mod tests {
         ExportScope::export_all(&cfg).expect("export ExportScope bindings");
         CapStatus::export_all(&cfg).expect("export CapStatus bindings");
         AlertRecord::export_all(&cfg).expect("export AlertRecord bindings");
+        ConnectionFilter::export_all(&cfg).expect("export ConnectionFilter bindings");
+        ConnectionPage::export_all(&cfg).expect("export ConnectionPage bindings");
     }
+}
+
+/// Filter, pagination, and listening-port options for [`get_connections`].
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq, TS)]
+#[serde(default, rename_all = "camelCase")]
+#[ts(rename_all = "camelCase", optional_fields)]
+pub struct ConnectionFilter {
+    /// Optional application ID to filter by.
+    pub app_id: Option<String>,
+    /// Optional list of TCP states to include (e.g. `["ESTABLISHED", "TIME_WAIT"]`).
+    pub state: Option<Vec<String>>,
+    /// Optional case-insensitive search substring across app, address, port, service, or hostname.
+    pub search: Option<String>,
+    /// Maximum items to return (default `200`, clamped to `1..=500`).
+    pub limit: Option<u32>,
+    /// Pagination offset into the filtered, sorted connection list.
+    pub offset: Option<u32>,
+    /// Whether to include the lightweight listening ports list in the response.
+    pub include_listening: Option<bool>,
+}
+
+/// Live TCP connection snapshot for the on-demand Connection Inspector (never persisted or exported).
+#[derive(Debug, Clone, Serialize, PartialEq, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(rename_all = "camelCase")]
+pub struct ConnectionInfo {
+    /// Stable kernel socket cookie (or fallback inode key) formatted as a string.
+    pub cookie: String,
+    /// Owning application identifier.
+    pub app_id: String,
+    /// Owning application display name.
+    pub app_name: String,
+    /// IP family (`"ipv4"` or `"ipv6"`).
+    pub family: String,
+    /// Kernel TCP state name (for example `"ESTABLISHED"` or `"TIME_WAIT"`).
+    pub state: String,
+    /// Local IP address.
+    pub local_addr: String,
+    /// Local TCP port.
+    pub local_port: u16,
+    /// Remote peer IP address.
+    pub remote_addr: String,
+    /// Remote peer TCP port.
+    pub remote_port: u16,
+    /// Well-known or `/etc/services` TCP service name for `remotePort`, if known.
+    pub service_name: Option<String>,
+    /// Reverse-DNS hostname for `remoteAddr` (only populated when `reverseDnsEnabled` is true).
+    pub hostname: Option<String>,
+    /// Current receive rate in bytes per second.
+    pub rx_bytes_per_sec: f64,
+    /// Current transmit rate in bytes per second.
+    pub tx_bytes_per_sec: f64,
+    /// Cumulative received bytes since first seen by Fluxus.
+    #[ts(type = "number")]
+    pub rx_bytes: u64,
+    /// Cumulative transmitted bytes since first seen by Fluxus.
+    #[ts(type = "number")]
+    pub tx_bytes: u64,
+    /// Seconds elapsed since Fluxus first observed this socket.
+    #[ts(type = "number")]
+    pub age_secs: u64,
+}
+
+/// Lightweight listening TCP socket entry (shown only when `includeListening` is true).
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(rename_all = "camelCase")]
+pub struct ListeningPortInfo {
+    /// Owning application identifier.
+    pub app_id: String,
+    /// Owning application display name.
+    pub app_name: String,
+    /// IP family (`"ipv4"` or `"ipv6"`).
+    pub family: String,
+    /// Bound local IP address.
+    pub local_addr: String,
+    /// Bound local TCP port.
+    pub local_port: u16,
+    /// Well-known or `/etc/services` TCP service name for `localPort`, if known.
+    pub service_name: Option<String>,
+}
+
+/// Paginated response returned by `get_connections`.
+#[derive(Debug, Clone, Default, Serialize, PartialEq, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(rename_all = "camelCase")]
+pub struct ConnectionPage {
+    /// Connections in the requested page.
+    pub items: Vec<ConnectionInfo>,
+    /// Total number of matching connections before pagination.
+    #[ts(type = "number")]
+    pub total: usize,
+    /// Effective page size used (`1..=500`).
+    pub limit: u32,
+    /// Offset applied.
+    pub offset: u32,
+    /// Lightweight list of listening TCP ports (empty unless `includeListening` is true).
+    pub listening: Vec<ListeningPortInfo>,
 }

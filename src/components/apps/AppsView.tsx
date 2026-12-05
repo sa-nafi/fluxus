@@ -50,13 +50,18 @@ function AppsLoadingSkeleton() {
 interface AppsViewProps {
   /** Whether the Apps tab is currently visible (used to seed initial scope from Live tab). */
   isActive?: boolean;
+  /** Optional callback to jump to Connections tab pre-filtered to `appId`. */
+  onViewConnections?: (appId: string) => void;
 }
 
 /**
  * Live Per-App bandwidth tab displaying an interface scope selector, dismissible limitations banner,
  * top-5 stacked throughput chart, and interactive stable-order app table.
  */
-export function AppsView({ isActive = true }: AppsViewProps) {
+export function AppsView({
+  isActive = true,
+  onViewConnections,
+}: AppsViewProps) {
   const {
     status,
     latestTick,
@@ -212,7 +217,7 @@ export function AppsView({ isActive = true }: AppsViewProps) {
       {status !== "unavailable" && hasTick && hasTraffic && (
         <>
           <TopAppsChart />
-          <AppsTable />
+          <AppsTable onViewConnections={onViewConnections} />
         </>
       )}
 

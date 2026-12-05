@@ -9,11 +9,15 @@ use crate::app_identity::{AppIconResolver, DesktopIndexStore};
 use crate::caps::{AlertManager, MAX_ALERT_HISTORY};
 use crate::interfaces;
 use crate::models::{
-    AlertRecord, AppUsage, AppsTick, CapStatus, DayUsage, DbInfo, DiagnosticsInfo, ExportFormat,
-    ExportScope, FieldAdjustment, InterfaceUsage, MonthUsage, NetworkTick, RestoreResult, Settings,
-    SettingsPatch, TotalUsage, UpdateSettingsResult, VacuumResult, WarningEvent,
+    AlertRecord, AppUsage, AppsTick, CapStatus, ConnectionFilter, ConnectionInfo, ConnectionPage,
+    DayUsage, DbInfo, DiagnosticsInfo, ExportFormat, ExportScope, FieldAdjustment, InterfaceUsage,
+    ListeningPortInfo, MonthUsage, NetworkTick, RestoreResult, Settings, SettingsPatch, TotalUsage,
+    UpdateSettingsResult, VacuumResult, WarningEvent,
 };
+use crate::per_app::TrackedConnection;
+use crate::rdns::RdnsResolver;
 use crate::sampler::{SETTINGS_CHANGED_EVENT, SamplerHandle, WarningState};
+use crate::services;
 use crate::settings::SettingsStore;
 use crate::storage::{self, UsageStorage};
 use crate::tray::TrayController;
@@ -79,6 +83,151 @@ pub async fn set_exclude_loopback(
     };
     update_settings(patch, app, sampler, store, alerts, tray).await?;
     Ok(())
+}
+
+const DEFAULT_CONNECTIONS_LIMIT: u32 = 200;
+const MAX_CONNECTIONS_LIMIT: u32 = 500;
+
+/// Returns an on-demand, bounded page of live TCP connections (never persisted or exported).
+#[tauri::command]
+pub async fn get_connections(
+    filter: Option<ConnectionFilter>,
+    sampler: State<'_, SamplerHandle>,
+    store: State<'_, Arc<SettingsStore>>,
+    rdns: State<'_, Arc<RdnsResolver>>,
+) -> Result<ConnectionPage, String> {
+    let filter = filter.unwrap_or_default();
+    let reverse_dns_enabled = store.get().map(|s| s.reverse_dns_enabled).unwrap_or(false);
+    let connections = sampler.connections_snapshot().await;
+    let listening = if filter.include_listening.unwrap_or(false) {
+        sampler.listening_snapshot().await
+    } else {
+        Vec::new()
+    };
+
+    Ok(build_connection_page(
+        &connections,
+        listening,
+        &filter,
+        |ip| rdns.lookup(ip, reverse_dns_enabled),
+    ))
+}
+
+/// Filters, sorts, enriches, and paginates live [`TrackedConnection`] snapshots.
+pub fn build_connection_page<F>(
+    connections: &[TrackedConnection],
+    listening: Vec<ListeningPortInfo>,
+    filter: &ConnectionFilter,
+    mut lookup_rdns: F,
+) -> ConnectionPage
+where
+    F: FnMut(std::net::IpAddr) -> Option<String>,
+{
+    let limit = filter
+        .limit
+        .unwrap_or(DEFAULT_CONNECTIONS_LIMIT)
+        .clamp(1, MAX_CONNECTIONS_LIMIT);
+    let offset = filter.offset.unwrap_or(0);
+
+    let app_filter = filter
+        .app_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let state_filters: Vec<String> = filter
+        .state
+        .as_ref()
+        .map(|list| {
+            list.iter()
+                .map(|s| s.trim().to_ascii_uppercase())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let search = filter
+        .search
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let mut matched: Vec<ConnectionInfo> = connections
+        .iter()
+        .filter(|conn| {
+            let app_ok = app_filter.is_none_or(|app_id| conn.app_id == app_id);
+            let state_ok =
+                state_filters.is_empty() || state_filters.iter().any(|s| s == conn.state);
+            app_ok && state_ok
+        })
+        .filter_map(|conn| {
+            let service_name = services::lookup_tcp_service(conn.remote_port);
+            let hostname = lookup_rdns(conn.remote_addr);
+            let local_addr = conn.local_addr.to_string();
+            let remote_addr = conn.remote_addr.to_string();
+
+            if let Some(q) = search.as_deref() {
+                let port_str = conn.remote_port.to_string();
+                let matches = conn.app_name.to_ascii_lowercase().contains(q)
+                    || conn.app_id.to_ascii_lowercase().contains(q)
+                    || local_addr.to_ascii_lowercase().contains(q)
+                    || remote_addr.to_ascii_lowercase().contains(q)
+                    || port_str.contains(q)
+                    || service_name
+                        .as_deref()
+                        .is_some_and(|s| s.to_ascii_lowercase().contains(q))
+                    || hostname
+                        .as_deref()
+                        .is_some_and(|h| h.to_ascii_lowercase().contains(q));
+                if !matches {
+                    return None;
+                }
+            }
+
+            Some(ConnectionInfo {
+                cookie: conn.cookie.clone(),
+                app_id: conn.app_id.clone(),
+                app_name: conn.app_name.clone(),
+                family: conn.family.to_string(),
+                state: conn.state.to_string(),
+                local_addr,
+                local_port: conn.local_port,
+                remote_addr,
+                remote_port: conn.remote_port,
+                service_name,
+                hostname,
+                rx_bytes_per_sec: conn.rx_bytes_per_sec,
+                tx_bytes_per_sec: conn.tx_bytes_per_sec,
+                rx_bytes: conn.rx_bytes,
+                tx_bytes: conn.tx_bytes,
+                age_secs: conn.age_secs,
+            })
+        })
+        .collect();
+
+    matched.sort_by(|a, b| {
+        let rate_cmp = (b.rx_bytes_per_sec + b.tx_bytes_per_sec)
+            .total_cmp(&(a.rx_bytes_per_sec + a.tx_bytes_per_sec));
+        if rate_cmp != std::cmp::Ordering::Equal {
+            return rate_cmp;
+        }
+        let bytes_cmp = (b.rx_bytes + b.tx_bytes).cmp(&(a.rx_bytes + a.tx_bytes));
+        if bytes_cmp != std::cmp::Ordering::Equal {
+            return bytes_cmp;
+        }
+        a.cookie.cmp(&b.cookie)
+    });
+
+    let total = matched.len();
+    let start = (offset as usize).min(total);
+    let end = start.saturating_add(limit as usize).min(total);
+    let items = matched[start..end].to_vec();
+
+    ConnectionPage {
+        items,
+        total,
+        limit,
+        offset,
+        listening,
+    }
 }
 
 /// Resolves and caches a small PNG/SVG data URI icon for `app_id`, returning `None` if unavailable.
@@ -741,5 +890,134 @@ mod tests {
         assert!(verify_reset_token("reset").is_err());
         assert!(verify_reset_token("RESET ").is_err());
         assert!(verify_reset_token("RESET").is_ok());
+    }
+
+    #[test]
+    fn connection_page_filters_sorts_clamps_limit_and_paginates() {
+        use std::net::{IpAddr, Ipv4Addr};
+
+        let conns = vec![
+            TrackedConnection {
+                cookie: "0001".into(),
+                app_id: "/usr/bin/curl".into(),
+                app_name: "Curl".into(),
+                family: "ipv4",
+                state: "ESTABLISHED",
+                local_addr: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+                local_port: 50000,
+                remote_addr: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
+                remote_port: 443,
+                rx_bytes_per_sec: 500.0,
+                tx_bytes_per_sec: 100.0,
+                rx_bytes: 10_000,
+                tx_bytes: 2_000,
+                age_secs: 12,
+            },
+            TrackedConnection {
+                cookie: "0002".into(),
+                app_id: "/usr/bin/curl".into(),
+                app_name: "Curl".into(),
+                family: "ipv4",
+                state: "TIME_WAIT",
+                local_addr: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+                local_port: 50001,
+                remote_addr: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2)),
+                remote_port: 80,
+                rx_bytes_per_sec: 1_500.0,
+                tx_bytes_per_sec: 500.0,
+                rx_bytes: 5_000,
+                tx_bytes: 1_000,
+                age_secs: 4,
+            },
+            TrackedConnection {
+                cookie: "0003".into(),
+                app_id: "/usr/bin/ssh".into(),
+                app_name: "SSH".into(),
+                family: "ipv4",
+                state: "ESTABLISHED",
+                local_addr: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+                local_port: 50002,
+                remote_addr: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 3)),
+                remote_port: 22,
+                rx_bytes_per_sec: 100.0,
+                tx_bytes_per_sec: 50.0,
+                rx_bytes: 1_000,
+                tx_bytes: 500,
+                age_secs: 30,
+            },
+        ];
+
+        // Limit clamps to 500 max
+        let clamped = build_connection_page(
+            &conns,
+            Vec::new(),
+            &ConnectionFilter {
+                limit: Some(9_999),
+                ..ConnectionFilter::default()
+            },
+            |_| None,
+        );
+        assert_eq!(clamped.limit, 500);
+        assert_eq!(clamped.total, 3);
+        assert_eq!(clamped.items[0].cookie, "0002"); // highest rate (2000 B/s)
+        assert_eq!(clamped.items[0].service_name.as_deref(), Some("http"));
+
+        // Filter by appId + state + pagination
+        let filtered = build_connection_page(
+            &conns,
+            Vec::new(),
+            &ConnectionFilter {
+                app_id: Some("/usr/bin/curl".into()),
+                state: Some(vec!["established".into()]),
+                limit: Some(1),
+                offset: Some(0),
+                ..ConnectionFilter::default()
+            },
+            |_| Some("cdn.example".into()),
+        );
+        assert_eq!(filtered.total, 1);
+        assert_eq!(filtered.items[0].cookie, "0001");
+        assert_eq!(filtered.items[0].service_name.as_deref(), Some("https"));
+        assert_eq!(filtered.items[0].hostname.as_deref(), Some("cdn.example"));
+    }
+
+    #[test]
+    fn privacy_storage_and_exports_never_contain_remote_ips_or_hostnames() {
+        use crate::storage::PendingAppMeta;
+        use std::collections::HashMap;
+
+        let storage = UsageStorage::open_in_memory().expect("open memory db");
+        let mut ifaces = HashMap::new();
+        ifaces.insert((3_600, "eth0".to_string()), (10_000, 2_000));
+        let mut app_buckets = HashMap::new();
+        app_buckets.insert(
+            (3_600, "/usr/bin/curl".to_string(), "eth0".to_string()),
+            (10_000, 2_000),
+        );
+        let mut app_meta = HashMap::new();
+        app_meta.insert(
+            "/usr/bin/curl".to_string(),
+            PendingAppMeta {
+                display_name: "Curl".to_string(),
+                exe_path: Some("/usr/bin/curl".to_string()),
+                first_seen: 3_600,
+                last_seen: 3_650,
+            },
+        );
+        storage
+            .flush_all(&ifaces, &app_buckets, &app_meta)
+            .expect("flush deltas");
+
+        let secret_ip = "198.51.100.42";
+        let secret_host = "secret-peer.internal.example";
+        for fmt in [ExportFormat::Csv, ExportFormat::Json] {
+            for scope in [ExportScope::Interfaces, ExportScope::Apps] {
+                let exported = storage
+                    .export_usage_with_scope(fmt, scope)
+                    .expect("export usage");
+                assert!(!exported.contains(secret_ip));
+                assert!(!exported.contains(secret_host));
+            }
+        }
     }
 }

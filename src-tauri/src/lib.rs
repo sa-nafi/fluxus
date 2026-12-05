@@ -21,8 +21,12 @@ pub mod models;
 pub mod per_app;
 /// Socket-inode to process `(pid, start_time)` attribution.
 pub mod procmap;
+/// Opt-in, bounded, rate-limited reverse DNS resolver.
+pub mod rdns;
 /// Periodic sampling loop and rate aggregation.
 pub mod sampler;
+/// Well-known and `/etc/services` TCP service port lookup.
+pub mod services;
 /// Persisted JSON settings store.
 pub mod settings;
 /// Linux `NETLINK_SOCK_DIAG` TCP socket statistics collector.
@@ -190,6 +194,7 @@ pub fn run() {
             let icon_resolver = Arc::new(app_identity::AppIconResolver::new(Arc::clone(
                 &desktop_index,
             )));
+            let rdns_resolver = Arc::new(rdns::RdnsResolver::new());
 
             let alert_manager = Arc::new(caps::AlertManager::new(
                 storage_state.0.clone(),
@@ -234,6 +239,7 @@ pub fn run() {
             app.manage(storage_state);
             app.manage(desktop_index);
             app.manage(icon_resolver);
+            app.manage(rdns_resolver);
             app.manage(alert_manager);
             app.manage(tray_controller);
             app.manage(sampler);
@@ -284,6 +290,7 @@ pub fn run() {
             commands::get_apps_snapshot,
             commands::set_apps_scope,
             commands::get_app_icon,
+            commands::get_connections,
             commands::refresh_desktop_index,
             commands::list_interfaces,
             commands::set_sample_interval,

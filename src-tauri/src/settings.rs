@@ -175,6 +175,9 @@ impl SettingsStore {
         if let Some(alert_rules) = patch.alert_rules {
             next.alert_rules = alert_rules;
         }
+        if let Some(reverse_dns_enabled) = patch.reverse_dns_enabled {
+            next.reverse_dns_enabled = reverse_dns_enabled;
+        }
 
         let adjusted = validate_and_normalize(&mut next);
         write_settings_atomic(&self.path, &next)?;
@@ -369,6 +372,12 @@ fn parse_settings_str(raw: &str, path: &Path, warnings: &mut Vec<SettingsLoadWar
     parse_field(map, "weekStart", &mut settings.week_start, &mut fallbacks);
     parse_field(map, "dataCaps", &mut settings.data_caps, &mut fallbacks);
     parse_field(map, "alertRules", &mut settings.alert_rules, &mut fallbacks);
+    parse_field(
+        map,
+        "reverseDnsEnabled",
+        &mut settings.reverse_dns_enabled,
+        &mut fallbacks,
+    );
 
     let adjustments = validate_and_normalize(&mut settings);
     if !fallbacks.is_empty() || !adjustments.is_empty() {

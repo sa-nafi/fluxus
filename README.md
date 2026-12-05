@@ -88,7 +88,7 @@ Fluxus is strictly local and never performs network requests or telemetry. All s
   - `alerts(id, kind, title, message, fired_at)` — up to 200 recent cap and rate alert records
   - `meta(key, value)` — schema version (`4`)
 - **Persisted in `settings.json`:** `version`, `sampleIntervalMs`, `theme`, `excludeLoopback`, `retentionDays`, `timezone`, `closeToTray`, `startMinimized`, `autostart`, `notificationsEnabled`, `dismissedBanners`, `billingCycleDay`, `weekStart`, `dataCaps`, and `alertRules`.
-- **Never stored or emitted:** packet payloads, URLs, DNS names, hostnames, remote IP addresses, port tuples, or socket/connection history (only an in-memory live `connectionCount` and active OS PIDs are emitted for the live UI).
+- **Never stored or emitted:** packet payloads, URLs, DNS names, hostnames, remote IP addresses, remote port tuples, or socket/connection history (the on-demand **Connections** tab is live-only, never persisted or exported, and opt-in `reverseDnsEnabled` is off by default).
 
 ## Data Storage & Settings
 
@@ -131,6 +131,8 @@ fluxus/
 │   │   ├── sampler.rs        # Dual Tokio sampler loops & warning emitter
 │   │   ├── caps.rs           # Data cap period math, threshold & rate alerts
 │   │   ├── tray.rs           # System tray icon, throttled menu, visibility gating
+│   │   ├── services.rs       # Well-known & /etc/services TCP port lookup
+│   │   ├── rdns.rs           # Opt-in bounded TTL & rate-limited reverse DNS
 │   │   ├── storage.rs        # SQLite v4 WAL persistence & batched writer thread
 │   │   ├── settings.rs       # settings.json persistence
 │   │   └── commands.rs       # Tauri IPC commands
@@ -199,7 +201,7 @@ npm run tauri build
 
 - [x] **Phase 1:** project scaffold, interface totals, live graph, SQLite usage history, CSV/JSON export, settings & hardening
 - [x] **Phase 2:** per-app bandwidth (`sock_diag` + `/proc`), live Apps view, `.desktop` names & icons, SQLite v2 app history, hardening & docs
-- [x] **Phase 3 (3.1–3.4):** versioned settings & data management, interface-aware per-app stats, data caps & rate alerts, system tray, background mode, single instance & autostart
+- [x] **Phase 3 (3.1–3.5):** versioned settings & data management, interface-aware per-app stats, data caps & rate alerts, system tray & autostart, and on-demand Connection Inspector
 - [ ] **Stretch:** optional UDP capture helper, optional privileged helper for other users' processes, eBPF collector
 
 ## Contributing

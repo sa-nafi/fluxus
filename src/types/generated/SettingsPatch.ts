@@ -63,4 +63,8 @@ dataCaps?: Array<DataCap>,
 /**
  * Updated list of configured rate alert rules.
  */
-alertRules?: Array<AlertRule>, };
+alertRules?: Array<AlertRule>, 
+/**
+ * Updated opt-in reverse DNS setting.
+ */
+reverseDnsEnabled?: boolean, };

@@ -30,6 +30,7 @@ export const DEFAULT_SETTINGS: Settings = {
   weekStart: "monday",
   dataCaps: [],
   alertRules: [],
+  reverseDnsEnabled: false,
 };
 
 export interface SettingsState {
@@ -80,6 +81,9 @@ function mergePatch(current: Settings, patch: SettingsPatch): Settings {
     ...(patch.weekStart !== undefined ? { weekStart: patch.weekStart } : {}),
     ...(patch.dataCaps !== undefined ? { dataCaps: patch.dataCaps } : {}),
     ...(patch.alertRules !== undefined ? { alertRules: patch.alertRules } : {}),
+    ...(patch.reverseDnsEnabled !== undefined
+      ? { reverseDnsEnabled: patch.reverseDnsEnabled }
+      : {}),
   };
 }
 

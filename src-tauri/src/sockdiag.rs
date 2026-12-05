@@ -60,6 +60,24 @@ pub enum TcpState {
 }
 
 impl TcpState {
+    /// Returns the standard Linux TCP state label (e.g. `"ESTABLISHED"`).
+    pub fn as_label(self) -> &'static str {
+        match self {
+            Self::Established => "ESTABLISHED",
+            Self::SynSent => "SYN_SENT",
+            Self::SynRecv => "SYN_RECV",
+            Self::FinWait1 => "FIN_WAIT1",
+            Self::FinWait2 => "FIN_WAIT2",
+            Self::TimeWait => "TIME_WAIT",
+            Self::Close => "CLOSE",
+            Self::CloseWait => "CLOSE_WAIT",
+            Self::LastAck => "LAST_ACK",
+            Self::Listen => "LISTEN",
+            Self::Closing => "CLOSING",
+            Self::Unknown(_) => "UNKNOWN",
+        }
+    }
+
     fn from_raw(raw: u8) -> Self {
         match raw {
             1 => Self::Established,
@@ -101,6 +119,19 @@ pub struct SocketStat {
     pub bytes_received: u64,
 }
 
+/// Lightweight TCP `LISTEN` socket captured during `dump_tcp` without extra netlink calls.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListeningSocket {
+    /// Socket inode number.
+    pub inode: u32,
+    /// Owning user ID.
+    pub uid: u32,
+    /// Address family (`V4` or `V6`).
+    pub family: Family,
+    /// Bound local address and port.
+    pub local: SocketAddr,
+}
+
 /// Diagnostic counters recorded during the most recent `dump_tcp` call.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DumpDiagnostics {
@@ -135,6 +166,7 @@ pub struct SockDiag {
     recv_buf: Vec<u8>,
     next_seq: u32,
     last_diagnostics: DumpDiagnostics,
+    last_listening: Vec<ListeningSocket>,
 }
 
 impl std::fmt::Debug for SockDiag {
@@ -157,6 +189,7 @@ impl SockDiag {
             recv_buf: vec![0u8; DEFAULT_RECV_BUF_SIZE],
             next_seq: 1,
             last_diagnostics: DumpDiagnostics::default(),
+            last_listening: Vec::new(),
         })
     }
 
@@ -165,14 +198,20 @@ impl SockDiag {
         self.last_diagnostics
     }
 
+    /// Takes the listening sockets captured during the most recent [`Self::dump_tcp`] call.
+    pub fn take_listening(&mut self) -> Vec<ListeningSocket> {
+        std::mem::take(&mut self.last_listening)
+    }
+
     /// Dumps all non-`LISTEN` IPv4 and IPv6 TCP sockets that have `tcp_info` counters.
     pub fn dump_tcp(&mut self) -> Result<Vec<SocketStat>, SockDiagError> {
         let mut results = Vec::new();
+        let mut listening = Vec::new();
         let mut diag = DumpDiagnostics::default();
 
-        self.dump_family_with_retry(Family::V4, &mut results, &mut diag)?;
+        self.dump_family_with_retry(Family::V4, &mut results, &mut listening, &mut diag)?;
 
-        match self.dump_family_with_retry(Family::V6, &mut results, &mut diag) {
+        match self.dump_family_with_retry(Family::V6, &mut results, &mut listening, &mut diag) {
             Ok(()) => {}
             Err(SockDiagError::UnsupportedKernel(reason)) => {
                 tracing::debug!(reason, "IPv6 sock_diag unavailable; continuing with IPv4");
@@ -181,6 +220,7 @@ impl SockDiag {
         }
 
         self.last_diagnostics = diag;
+        self.last_listening = listening;
         Ok(results)
     }
 
@@ -188,19 +228,22 @@ impl SockDiag {
         &mut self,
         family: Family,
         out: &mut Vec<SocketStat>,
+        listening: &mut Vec<ListeningSocket>,
         diag: &mut DumpDiagnostics,
     ) -> Result<(), SockDiagError> {
         let checkpoint_len = out.len();
+        let checkpoint_listen_len = listening.len();
         let checkpoint_diag = *diag;
 
-        match self.dump_family(family, out, diag) {
+        match self.dump_family(family, out, listening, diag) {
             Ok(()) => Ok(()),
             Err(SockDiagError::Transient(reason)) if reason.contains("ENOBUFS") => {
                 tracing::warn!(?family, reason, "sock_diag hit ENOBUFS; retrying dump once");
                 out.truncate(checkpoint_len);
+                listening.truncate(checkpoint_listen_len);
                 *diag = checkpoint_diag;
                 self.drain_pending_nonblocking();
-                self.dump_family(family, out, diag)
+                self.dump_family(family, out, listening, diag)
             }
             Err(err) => Err(err),
         }
@@ -210,6 +253,7 @@ impl SockDiag {
         &mut self,
         family: Family,
         out: &mut Vec<SocketStat>,
+        listening: &mut Vec<ListeningSocket>,
         diag: &mut DumpDiagnostics,
     ) -> Result<(), SockDiagError> {
         let seq = self.next_seq;
@@ -220,7 +264,13 @@ impl SockDiag {
 
         loop {
             let bytes_read = recv_netlink_packet(self.fd.as_raw_fd(), &mut self.recv_buf)?;
-            let outcome = parse_netlink_messages(&self.recv_buf[..bytes_read], seq, out, diag)?;
+            let outcome = parse_netlink_messages_with_listening(
+                &self.recv_buf[..bytes_read],
+                seq,
+                out,
+                Some(listening),
+                diag,
+            )?;
             if outcome == ParseOutcome::Done {
                 break;
             }
@@ -415,10 +465,21 @@ fn build_inet_diag_request(family: Family, seq: u32) -> [u8; NLMSG_HDRLEN + INET
     buf
 }
 
+#[cfg(test)]
 fn parse_netlink_messages(
+    buf: &[u8],
+    expected_seq: u32,
+    out: &mut Vec<SocketStat>,
+    diag: &mut DumpDiagnostics,
+) -> Result<ParseOutcome, SockDiagError> {
+    parse_netlink_messages_with_listening(buf, expected_seq, out, None, diag)
+}
+
+fn parse_netlink_messages_with_listening(
     mut buf: &[u8],
     expected_seq: u32,
     out: &mut Vec<SocketStat>,
+    mut listening: Option<&mut Vec<ListeningSocket>>,
     diag: &mut DumpDiagnostics,
 ) -> Result<ParseOutcome, SockDiagError> {
     let mut is_multipart = false;
@@ -476,14 +537,16 @@ fn parse_netlink_messages(
                     return Ok(ParseOutcome::Done);
                 }
             }
-            SOCK_DIAG_BY_FAMILY => match parse_inet_diag_entry(payload, diag) {
-                Ok(Some(stat)) => out.push(stat),
-                Ok(None) => {}
-                Err(err) => {
-                    diag.skipped_malformed += 1;
-                    tracing::warn!(error = %err, "skipping malformed inet_diag message");
+            SOCK_DIAG_BY_FAMILY => {
+                match parse_inet_diag_entry(payload, listening.as_deref_mut(), diag) {
+                    Ok(Some(stat)) => out.push(stat),
+                    Ok(None) => {}
+                    Err(err) => {
+                        diag.skipped_malformed += 1;
+                        tracing::warn!(error = %err, "skipping malformed inet_diag message");
+                    }
                 }
-            },
+            }
             other => {
                 tracing::debug!(
                     nlmsg_type = other,
@@ -519,6 +582,7 @@ fn handle_nlmsg_error(payload: &[u8]) -> Result<(), SockDiagError> {
 
 fn parse_inet_diag_entry(
     payload: &[u8],
+    listening: Option<&mut Vec<ListeningSocket>>,
     diag: &mut DumpDiagnostics,
 ) -> Result<Option<SocketStat>, SockDiagError> {
     if payload.len() < INET_DIAG_MSG_LEN {
@@ -542,6 +606,23 @@ fn parse_inet_diag_entry(
     let state = TcpState::from_raw(payload[1]);
     if state == TcpState::Listen {
         diag.skipped_listen += 1;
+        if let Some(list) = listening {
+            let sport = read_u16_be(payload, 4)?;
+            let local_ip = parse_ip_addr(family, &payload[8..24])?;
+            let idiag_if = read_u32_ne(payload, 40)?;
+            let uid = read_u32_ne(payload, 64)?;
+            let inode = read_u32_ne(payload, 68)?;
+            let local = match local_ip {
+                IpAddr::V4(_) => SocketAddr::new(local_ip, sport),
+                IpAddr::V6(v6) => SocketAddr::V6(SocketAddrV6::new(v6, sport, 0, idiag_if)),
+            };
+            list.push(ListeningSocket {
+                inode,
+                uid,
+                family,
+                local,
+            });
+        }
         return Ok(None);
     }
 

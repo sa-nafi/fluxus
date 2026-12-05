@@ -10,8 +10,8 @@ use crate::app_identity::DesktopIndexStore;
 use crate::caps::AlertManager;
 use crate::ifaddrs::{self, IfAddrMap};
 use crate::interfaces::{self, RateCalculator, RawReading};
-use crate::models::{AppsTick, NetworkTick, PerAppStatus, WarningEvent};
-use crate::per_app::{InterfaceRates, PerAppEngine, ProcAppResolver};
+use crate::models::{AppsTick, ListeningPortInfo, NetworkTick, PerAppStatus, WarningEvent};
+use crate::per_app::{InterfaceRates, PerAppEngine, ProcAppResolver, TrackedConnection};
 use crate::sockdiag::{SockDiag, SockDiagError};
 use crate::storage::{self, StorageWriter};
 
@@ -92,6 +92,8 @@ pub struct SamplerHandle {
     interval_tx: watch::Sender<u64>,
     latest_tick: Arc<RwLock<Option<NetworkTick>>>,
     latest_apps_tick: Arc<RwLock<Option<AppsTick>>>,
+    latest_connections: Arc<RwLock<Vec<TrackedConnection>>>,
+    latest_listening: Arc<RwLock<Vec<ListeningPortInfo>>>,
     exclude_loopback: Arc<AtomicBool>,
     window_visible: Arc<AtomicBool>,
     apps_scope: Arc<StdRwLock<Option<String>>>,
@@ -124,6 +126,16 @@ impl SamplerHandle {
                 tick.interface = self.apps_scope();
                 tick
             })
+    }
+
+    /// Returns the most recently sampled tracked TCP connections for the Connection Inspector.
+    pub async fn connections_snapshot(&self) -> Vec<TrackedConnection> {
+        self.latest_connections.read().await.clone()
+    }
+
+    /// Returns the most recently sampled listening TCP ports.
+    pub async fn listening_snapshot(&self) -> Vec<ListeningPortInfo> {
+        self.latest_listening.read().await.clone()
     }
 
     /// Controls whether loopback-only TCP sockets are excluded from per-app tracking.
@@ -251,6 +263,8 @@ pub fn spawn(
     let (interval_tx, interval_rx) = watch::channel(clamp_interval_ms(initial_interval_ms));
     let latest_tick = Arc::new(RwLock::new(None));
     let latest_apps_tick = Arc::new(RwLock::new(None));
+    let latest_connections = Arc::new(RwLock::new(Vec::new()));
+    let latest_listening = Arc::new(RwLock::new(Vec::new()));
     let exclude_loopback = Arc::new(AtomicBool::new(initial_exclude_loopback));
     let window_visible = Arc::new(AtomicBool::new(initial_window_visible));
     let apps_scope = Arc::new(StdRwLock::new(None));
@@ -299,6 +313,8 @@ pub fn spawn(
         interval_rx: interval_tx.subscribe(),
         latest_tick: Arc::clone(&latest_tick),
         latest_apps_tick: Arc::clone(&latest_apps_tick),
+        latest_connections: Arc::clone(&latest_connections),
+        latest_listening: Arc::clone(&latest_listening),
         exclude_loopback: Arc::clone(&exclude_loopback),
         apps_scope: Arc::clone(&apps_scope),
         scope_notify: Arc::clone(&scope_notify),
@@ -335,6 +351,8 @@ pub fn spawn(
         interval_tx,
         latest_tick,
         latest_apps_tick,
+        latest_connections,
+        latest_listening,
         exclude_loopback,
         window_visible,
         apps_scope,
@@ -366,6 +384,8 @@ where
     let (interval_tx, interval_rx) = watch::channel(clamp_interval_ms(initial_interval_ms));
     let latest_tick = Arc::new(RwLock::new(None));
     let latest_apps_tick = Arc::new(RwLock::new(None));
+    let latest_connections = Arc::new(RwLock::new(Vec::new()));
+    let latest_listening = Arc::new(RwLock::new(Vec::new()));
     let exclude_loopback = Arc::new(AtomicBool::new(true));
     let window_visible = Arc::new(AtomicBool::new(true));
     let apps_scope = Arc::new(StdRwLock::new(None));
@@ -391,6 +411,8 @@ where
             interval_tx,
             latest_tick,
             latest_apps_tick,
+            latest_connections,
+            latest_listening,
             exclude_loopback,
             window_visible,
             apps_scope,
@@ -493,6 +515,8 @@ struct AppsLoopContext {
     interval_rx: watch::Receiver<u64>,
     latest_tick: Arc<RwLock<Option<NetworkTick>>>,
     latest_apps_tick: Arc<RwLock<Option<AppsTick>>>,
+    latest_connections: Arc<RwLock<Vec<TrackedConnection>>>,
+    latest_listening: Arc<RwLock<Vec<ListeningPortInfo>>>,
     exclude_loopback: Arc<AtomicBool>,
     apps_scope: Arc<StdRwLock<Option<String>>>,
     scope_notify: Arc<Notify>,
@@ -533,6 +557,8 @@ where
         mut interval_rx,
         latest_tick,
         latest_apps_tick,
+        latest_connections,
+        latest_listening,
         exclude_loopback,
         apps_scope,
         scope_notify,
@@ -664,19 +690,23 @@ where
                     let max_gap = Some(period.saturating_mul(MAX_GAP_MULTIPLIER));
                     let res = match state.sock_diag.dump_tcp() {
                         Ok(sockets) => {
-                            let (mut tick, deltas) = state.engine.update_with_ifaddrs(
-                                sockets,
-                                &mut state.resolver,
-                                &state.ifaddrs,
-                                &iface_rates,
-                                Instant::now(),
-                                max_gap,
-                            );
+                            let raw_listening = state.sock_diag.take_listening();
+                            let (mut tick, deltas, listening) =
+                                state.engine.update_with_ifaddrs_and_listening(
+                                    sockets,
+                                    &raw_listening,
+                                    &mut state.resolver,
+                                    &state.ifaddrs,
+                                    &iface_rates,
+                                    Instant::now(),
+                                    max_gap,
+                                );
                             let elapsed_ms =
                                 u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                             tick.stats.collection_ms = elapsed_ms;
                             state.engine.set_last_collection_ms(elapsed_ms);
-                            Ok((tick, deltas))
+                            let connections = state.engine.last_connections().to_vec();
+                            Ok((tick, deltas, connections, listening))
                         }
                         Err(err) => Err(err),
                     };
@@ -685,7 +715,7 @@ where
                 .await;
 
                 match blocking_res {
-                    Ok((state, Ok((tick, deltas)))) => {
+                    Ok((state, Ok((tick, deltas, connections, listening)))) => {
                         collector = Some(state);
                         if let Some(writer) = &storage_writer {
                             writer.record_apps(storage::current_utc_secs(), deltas);
@@ -693,6 +723,14 @@ where
                         {
                             let mut guard = latest_apps_tick.write().await;
                             *guard = Some(tick.clone());
+                        }
+                        {
+                            let mut guard = latest_connections.write().await;
+                            *guard = connections;
+                        }
+                        {
+                            let mut guard = latest_listening.write().await;
+                            *guard = listening;
                         }
                         log_apps_tick_debug(&tick);
                         if let Err(err) = emit_fn(&tick) {
