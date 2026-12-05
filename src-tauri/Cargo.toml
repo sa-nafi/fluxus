@@ -1,8 +1,10 @@
 [package]
 name = "fluxus"
-version = "0.1.0"
-description = "A Tauri App"
-authors = ["you"]
+version = "1.0.0"
+description = "Lightweight Linux desktop network activity monitor with per-app TCP stats and usage history"
+authors = ["Shariar Abdullah Nafi <177193733+sa-nafi@users.noreply.github.com>"]
+license = "MIT"
+homepage = "https://github.com/sa-nafi/fluxus"
 edition = "2024"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html

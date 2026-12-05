@@ -4,6 +4,15 @@ All notable changes to Fluxus are documented in this file.
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-05
+
+First complete release spanning Phases 1–3: unprivileged Linux interface & per-app TCP bandwidth monitoring, local SQLite v4 history, data caps and rate alerts, system tray integration, live Connection Inspector, and Linux packaging (`.deb`, `.rpm`, `.AppImage`).
+
+### Upgrade Notes
+
+- **Automatic migrations:** Upgrading from `0.1.0` or `0.2.0` automatically migrates `settings.json` from `app_data_dir` (`~/.local/share/com.fluxus.app/`) to `app_config_dir` (`~/.config/com.fluxus.app/`) once, and upgrades `fluxus.db` non-destructively to SQLite schema v4 (preserving legacy Phase 2 per-app rows under `interface = '*'`).
+- **Backup first:** Before upgrading from an earlier build, create a backup via **Settings → Data → Backup database** (or copy `~/.local/share/com.fluxus.app/fluxus.db`).
+
 ### Added
 
 - **Versioned Settings System (`settings.rs`, `models.rs`)**: Replaced `AppSettings` with versioned `Settings` stored atomically (`temp + fsync + rename`) in `app_config_dir/settings.json`, featuring per-field validation/defaults, corrupt file quarantine (`settings.json.bad` + `"fluxus://warning"`), one-time migration from Phase 1/2 `app_data_dir/settings.json`, `RwLock`-backed `SettingsStore`, `"settings://changed"` events, live application of `sampleIntervalMs` / `excludeLoopback` / `retentionDays`, `reset_settings`, and deprecated one-off wrappers.

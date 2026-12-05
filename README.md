@@ -1,217 +1,133 @@
 # Fluxus
 
-A lightweight desktop network activity monitor for Linux, built with Tauri, Rust, and React. Fluxus shows live bandwidth, per-application TCP usage, and persistent daily/monthly history, in the spirit of GNOME System Monitor's Networks tab with per-app visibility added.
+Fluxus is a lightweight Linux desktop network activity monitor built with Tauri v2, Rust, and React. It shows live interface throughput, per-application TCP usage, live TCP connections, data caps and rate alerts, and persistent local usage history without requiring `root` privileges.
 
-> Developed as a university Computer Networks lab project.
+> Developed as a Computer Networks lab project. See the [Documentation Index](docs/index.md) for architecture, networking methodology, demo script, and report outline.
 
 ---
 
 ## Features
 
-- **Live bandwidth dashboard:** real-time download and upload rates across interfaces, updated every second (or configurable 0.5s / 1s / 2s)
-- **Live per-app activity:** see which applications are using TCP bandwidth right now via kernel `NETLINK_SOCK_DIAG`, with stacked top-5 area chart, mini sparklines, row-order freeze on hover/pause, 3-second smoothing, and expandable process details
-- **Friendly app names & icons:** background `.desktop` entry indexing and canonicalized local PNG/SVG icon resolution with Lucide fallback
-- **Data usage history:** daily and monthly interface and per-application usage stored locally across reboots, with per-app daily drill-down and attributed-vs-interface comparison
-- **Per-interface view:** switch between interfaces (`eth0`, `wlan0`, and so on) or view them combined on Live
-- **Export:** save interface or per-app hourly usage history as CSV or JSON
-- **Light, dark, and system themes**
+- **Live dashboard:** Real-time download and upload rates (`500 ms` / `1000 ms` / `2000 ms`) across all interfaces or a single NIC, rolling 2-minute `uPlot` area chart, and active data cap progress cards.
+- **Per-app TCP activity:** Unprivileged `NETLINK_SOCK_DIAG` (`tcp_info`) + `/proc/<pid>/fd` attribution, stacked Top-5 chart, smoothed 3-second rates, inline sparklines, hover-freeze row stability, `.desktop` friendly names/icons, and per-interface filtering.
+- **Live Connection Inspector:** On-demand, bounded (`<= 500` rows) table of live TCP sockets with state badges, service names, optional listening ports, read-only copy actions, collapsible TCP state explainer, and opt-in (off by default) reverse DNS.
+- **Usage history & export:** Persistent SQLite WAL hourly buckets (`Interfaces` and `Apps` views across Today, This month, 7d, 30d, 12m), per-app daily drill-down, and CSV/JSON export.
+- **Data caps & rate alerts:** Daily, Weekly, Monthly, and Billing-Cycle caps in local time (`chrono` / `chrono-tz`), linear projections (after `>= 10%` elapsed), sustained rate rules with cooldown, desktop notifications, and in-app toast fallback.
+- **System tray & autostart:** Monochrome tray icon with throttled live speed/worst-cap menu items, close-to-tray with graceful GNOME fallback, visibility-gated UI updates, single-instance guard, and `--minimized` autostart.
 
 ## Screenshots
 
-> _Screenshot placeholder — add screenshots of the Live dashboard, Apps view, and History views once captured._
->
-> - `![Fluxus Live Dashboard](docs/screenshot-live.png)`
-> - `![Fluxus Live Apps](docs/screenshot-apps.png)`
-> - `![Fluxus History](docs/screenshot-history.png)`
+> **Screenshots TODO (author capture checklist):** Capture and save the following PNGs under `docs/img/` before tagging `v1.0.0`:
+> - `docs/img/live.png` — **Live** tab during an active download with Data Caps card visible
+> - `docs/img/apps.png` — **Apps** tab showing Top-5 stacked chart and expanded app row
+> - `docs/img/connections.png` — **Connections** tab with TCP state badges and explainer open
+> - `docs/img/history.png` — **History → Apps** view with bar chart and top-apps breakdown
+> - `docs/img/settings.png` — **Settings → General / Alerts** view
 
-## Tech Stack
+<!-- Placeholder references (uncomment or replace once captured):
+![Fluxus Live Dashboard](docs/img/live.png)
+![Fluxus Live Apps](docs/img/apps.png)
+![Fluxus Connections](docs/img/connections.png)
+![Fluxus History](docs/img/history.png)
+![Fluxus Settings](docs/img/settings.png)
+-->
 
-### Frontend
+---
 
-| Purpose | Technology |
-| --- | --- |
-| UI framework | [React](https://react.dev) + [TypeScript](https://www.typescriptlang.org) |
-| Build tool | [Vite](https://vitejs.dev) |
-| Styling | [Tailwind CSS](https://tailwindcss.com) |
-| Components | [shadcn/ui](https://ui.shadcn.com) (Radix UI primitives) |
-| Data table | [TanStack Table](https://tanstack.com/table) v9 |
-| State management | [Zustand](https://zustand-demo.pmnd.rs) |
-| Live & history charts | [uPlot](https://github.com/leeoniya/uPlot) |
-| Icons | [lucide-react](https://lucide.dev) |
-| Linting, formatting & tests | ESLint + Prettier + Vitest + React Testing Library |
+## Install (Linux)
 
-### Backend
-
-| Purpose | Technology |
-| --- | --- |
-| Desktop framework | [Tauri](https://tauri.app) v2 |
-| Language | [Rust](https://www.rust-lang.org) |
-| Async runtime | [Tokio](https://tokio.rs) |
-| Interface stats | `/proc/net/dev` + `/sys/class/net/<iface>/{operstate,carrier}` |
-| Per-app TCP stats | `NETLINK_SOCK_DIAG` (`tcp_info`) + `/proc/<pid>/{fd,stat,exe,cmdline}` + XDG `.desktop` entries |
-| Persistence | SQLite via [`rusqlite`](https://crates.io/crates/rusqlite) (`bundled`) |
-| Serialization & typegen | [`serde`](https://serde.rs) / `serde_json` / [`ts-rs`](https://crates.io/crates/ts-rs) |
-| Logging | `tracing` + `tracing-subscriber` |
-| Error handling | `anyhow` / `thiserror` |
-
-## Architecture
-
-```
-┌──────────────────────────────┐        ┌──────────────────────────────────┐
-│        React Frontend        │        │          Rust Backend            │
-│                              │        │                                  │
-│  Zustand stores              │◄───────│  Sampler & Per-App Collector     │
-│  uPlot live & history charts │ events │   ├─ /proc/net/dev + sysfs       │
-│  TanStack Table (Apps)       │        │   ├─ NETLINK_SOCK_DIAG + ProcMap │
-│  shadcn/ui components        │───────►│   ├─ Desktop index & Icon cache  │
-│                              │commands│   └─ Batched SQLite WAL writer   │
-└──────────────────────────────┘        │  fluxus.db (WAL) + settings.json │
-                                        └──────────────────────────────────┘
-```
-
-**Design principles**
-
-- **Aggregate in Rust, never stream raw packets.** The backend computes rates and totals each tick and emits summary events (`network://tick`, `network://apps`) to the UI.
-- **Track sockets by kernel cookie.** `NETLINK_SOCK_DIAG` 64-bit cookies prevent reused ephemeral ports from misattributing counters across connections.
-- **Persist deltas, not raw counters.** Kernel counters reset on reboot, so Fluxus stores per-interval deltas in UTC hourly buckets and treats backward counters or `> 5×` suspend/resume gaps as clean re-baselines.
-- **Keep the UI unprivileged.** Phase 1 and Phase 2 run completely unprivileged without `root`, `CAP_NET_RAW`, or `CAP_NET_ADMIN`.
-
-## What Fluxus Stores (Privacy)
-
-Fluxus is strictly local and never performs network requests or telemetry. All stats are aggregated before storage or emission:
-
-- **Persisted in SQLite (`fluxus.db`):**
-  - `usage_hourly(bucket_start, interface, rx_bytes, tx_bytes)` — UTC hour-aligned interface byte totals
-  - `apps(app_id, display_name, exe_path, first_seen, last_seen)` — resolved executable/script identifier and display name
-  - `app_usage_iface_hourly(bucket_start, app_id, interface, rx_bytes, tx_bytes)` — UTC hour-aligned per-app, per-interface byte totals (`'*'` denotes legacy pre-v3.2 rows)
-  - `cap_events(cap_id, period_start, threshold, fired_at)` — deduplicated threshold crossings per cap period
-  - `alerts(id, kind, title, message, fired_at)` — up to 200 recent cap and rate alert records
-  - `meta(key, value)` — schema version (`4`)
-- **Persisted in `settings.json`:** `version`, `sampleIntervalMs`, `theme`, `excludeLoopback`, `retentionDays`, `timezone`, `closeToTray`, `startMinimized`, `autostart`, `notificationsEnabled`, `dismissedBanners`, `billingCycleDay`, `weekStart`, `dataCaps`, and `alertRules`.
-- **Never stored or emitted:** packet payloads, URLs, DNS names, hostnames, remote IP addresses, remote port tuples, or socket/connection history (the on-demand **Connections** tab is live-only, never persisted or exported, and opt-in `reverseDnsEnabled` is off by default).
-
-## Data Storage & Settings
-
-- **Usage database (`fluxus.db`):** lives in Tauri's Linux `app_data_dir` (default `~/.local/share/com.fluxus.app/`, or `$XDG_DATA_HOME/com.fluxus.app/`) — SQLite WAL mode with schema v4 (`usage_hourly`, `apps`, `app_usage_iface_hourly`, `cap_events`, `alerts`, `meta`), online backup, validated staged restore, retention pruning, and `VACUUM` tools in the **Settings → Data** section.
-- **Preferences (`settings.json`):** lives in Tauri's Linux `app_config_dir` (default `~/.config/com.fluxus.app/`, or `$XDG_CONFIG_HOME/com.fluxus.app/`), written atomically with per-field validation/defaults and automatic one-time migration from earlier `app_data_dir/settings.json` installs. Corrupt files are quarantined to `settings.json.bad` and replaced with defaults via a non-fatal warning.
-
-If the database fails to open (for example, corrupt file or read-only disk), Fluxus falls back to live-only mode and surfaces a non-fatal warning toast instead of failing to start. If `NETLINK_SOCK_DIAG` is unsupported by the kernel, Fluxus surfaces one warning and keeps interface-level Live & History monitoring working.
-
-## Known Limits
-
-- **TCP only for per-app stats:** `NETLINK_SOCK_DIAG` reports acknowledged TCP payload bytes (`tcpi_bytes_acked` / `tcpi_bytes_received`). UDP/QUIC traffic (HTTP/3, DNS, gaming, VoIP), L2/L3/L4 protocol headers, and TCP retransmissions are included in interface totals and roll into **Other / unattributed**.
-- **Unprivileged `/proc` visibility:** Without root privileges, Fluxus cannot read `/proc/<pid>/fd` for processes owned by other users (such as system daemons); those sockets are grouped by UID (`root (system)`, `system services`, or username).
-- **Short-lived sockets:** Connections that open and close completely between 1-second polls disappear before the next dump and cannot be attributed to an app.
-- **Approximate per-interface app attribution:** Per-app interface filtering matches each socket's local IP address (`getifaddrs`) to an interface. VPN/tunnel sockets match the tunnel interface (not the physical NIC), and policy-routed or ambiguous/unmatched local addresses (recorded as `"unknown"`) may diverge from physical egress routing; see [docs/per-app-design.md](docs/per-app-design.md) for details.
-- **Data cap boundary tolerance in half/quarter-hour timezones:** Hourly usage buckets are UTC hour-aligned (`bucket_start`) while cap periods use local midnight (`chrono` / `chrono-tz`). In timezones with `:30` or `:45` offsets, a period boundary falls mid-hour, giving an edge tolerance of at most 1 hour of usage.
-- **Sandboxed/Snap icon paths:** Icon lookup enforces canonical containment inside freedesktop icon-theme and pixmap directories; `.desktop` files pointing to icons outside those roots (e.g., `/snap/.../*.png`) safely fall back to the generic UI icon.
-
-## Project Structure
-
-```
-fluxus/
-├── src/                      # React frontend
-│   ├── components/           # Live dashboard, apps/, history/, AppIcon, settings, ui/
-│   ├── store/                # Zustand stores (networkStore, appsStore, historyStore, settingsStore, appIconStore)
-│   ├── hooks/                # Tauri feed & listener hooks (useNetworkFeed, useAppsFeed)
-│   ├── lib/                  # Formatters, history helpers, Tauri IPC wrappers
-│   ├── types/generated/      # TypeScript types generated from Rust via ts-rs
-│   └── App.tsx
-├── src-tauri/                # Rust backend
-│   ├── src/
-│   │   ├── main.rs
-│   │   ├── lib.rs            # Tauri builder, setup, lifecycle exit flush
-│   │   ├── models.rs         # Shared camelCase wire-contract structs
-│   │   ├── interfaces.rs     # /proc/net/dev + sysfs reader & RateCalculator
-│   │   ├── ifaddrs.rs        # Local IP-to-interface mapping (getifaddrs)
-│   │   ├── sockdiag.rs       # NETLINK_SOCK_DIAG IPv4/IPv6 TCP collector
-│   │   ├── procmap.rs        # Socket inode -> (pid, start_time) attribution cache
-│   │   ├── app_identity.rs   # .desktop index, friendly names & secure icon lookup
-│   │   ├── per_app.rs        # Pure zero-I/O socket-cookie delta & rate engine
-│   │   ├── sampler.rs        # Dual Tokio sampler loops & warning emitter
-│   │   ├── caps.rs           # Data cap period math, threshold & rate alerts
-│   │   ├── tray.rs           # System tray icon, throttled menu, visibility gating
-│   │   ├── services.rs       # Well-known & /etc/services TCP port lookup
-│   │   ├── rdns.rs           # Opt-in bounded TTL & rate-limited reverse DNS
-│   │   ├── storage.rs        # SQLite v4 WAL persistence & batched writer thread
-│   │   ├── settings.rs       # settings.json persistence
-│   │   └── commands.rs       # Tauri IPC commands
-│   ├── tests/                # Sampler & per-app integration + scaling benchmarks
-│   ├── Cargo.toml
-│   └── tauri.conf.json
-├── docs/                     # Design & accuracy validation guides
-├── scripts/                  # Synthetic loopback load generator (socket_load.py)
-├── .github/workflows/ci.yml  # GitHub Actions CI
-├── CHANGELOG.md
-├── package.json
-└── README.md
-```
-
-## Getting Started
-
-### Prerequisites
-
-- [Rust](https://rustup.rs) (stable)
-- [Node.js](https://nodejs.org) 20+ and npm
-- Tauri v2 system dependencies for Linux (`libwebkit2gtk-4.1-dev`, `build-essential`, `libxdo-dev`, `libssl-dev`, `libayatana-appindicator3-dev`, `librsvg2-dev`). See the [Tauri prerequisites guide](https://tauri.app/start/prerequisites/).
-
-### Install and Run
+Download `.deb`, `.rpm`, or `.AppImage` and `SHA256SUMS` from [GitHub Releases](https://github.com/sa-nafi/fluxus/releases):
 
 ```bash
-git clone https://github.com/<your-username>/fluxus.git
+# Verify download checksum
+sha256sum -c --ignore-missing SHA256SUMS
+
+# Ubuntu / Debian (.deb)
+sudo apt-get update && sudo apt-get install -y ./Fluxus_*.deb
+
+# Fedora / RHEL (.rpm)
+sudo dnf install -y ./Fluxus-*.rpm
+
+# Portable AppImage
+chmod +x Fluxus_*.AppImage && ./Fluxus_*.AppImage
+```
+
+Uninstall without deleting your usage history or settings:
+
+```bash
+sudo apt-get remove -y fluxus   # Debian/Ubuntu
+sudo dnf remove -y fluxus       # Fedora/RHEL
+```
+
+To also delete all local Fluxus data (`fluxus.db`, `settings.json`, cache):
+
+```bash
+rm -rf ~/.local/share/com.fluxus.app ~/.config/com.fluxus.app ~/.cache/com.fluxus.app
+```
+
+> Flatpak and Snap are unsupported because their sandboxes block host `/proc/<pid>/fd` and `NETLINK_SOCK_DIAG`. See [docs/packaging.md](docs/packaging.md) for runtime dependencies and upgrade details.
+
+---
+
+## Build from Source
+
+Prerequisites: [Rust](https://rustup.rs) (stable), [Node.js](https://nodejs.org) 20+, and Tauri v2 Linux packages (`libwebkit2gtk-4.1-dev`, `build-essential`, `libxdo-dev`, `libssl-dev`, `libayatana-appindicator3-dev`, `librsvg2-dev`).
+
+```bash
+git clone https://github.com/sa-nafi/fluxus.git
 cd fluxus
 
 npm install
-npm run tauri dev
+npm run tauri dev    # development mode
+npm run tauri build  # builds .deb, .rpm, and .AppImage
 ```
 
-### Build
+---
 
-```bash
-npm run tauri build
-```
+## Usage Tour
 
-## Development
+1. **Live:** Select **All interfaces** or a specific NIC (`wlan0`, `eth0`) to monitor real-time download/upload rates and data cap progress.
+2. **Apps:** View per-application TCP throughput, hover any row to freeze sorting, expand a row for PID/executable details, or click **View connections**.
+3. **Connections:** Inspect active TCP sockets (and optional listening ports) with state badges and service names. Polling pauses automatically when the tab or window is hidden.
+4. **History:** Switch between **Interfaces** and **Apps** across Today, This month, 7d, 30d, or 12m, drill into individual apps, or export CSV/JSON.
+5. **Settings:** Configure sampling interval, theme, loopback exclusion, tray/autostart behavior, data caps, rate alert rules, database backup/restore/retention, and opt-in reverse DNS.
 
-### Frontend Scripts (`npm run <script>`)
+See [docs/user-guide.md](docs/user-guide.md) for full details.
 
-| Script | Description |
-| --- | --- |
-| `dev` | Start Vite dev server |
-| `build` | Run `tsc` and build production frontend bundle |
-| `preview` | Preview built frontend bundle |
-| `tauri` | Run Tauri CLI (`npm run tauri dev` / `npm run tauri build`) |
-| `lint` | Run ESLint across the repository |
-| `format` | Format files with Prettier |
-| `typecheck` | Run strict TypeScript check (`tsc --noEmit`) |
-| `test` | Run Vitest unit & component tests (`vitest run`) |
-| `gen:types` | Regenerate TypeScript bindings in `src/types/generated/` via `ts-rs` |
+---
 
-### Backend Commands (inside `src-tauri/`)
+## Privacy
 
-| Command | Description |
-| --- | --- |
-| `cargo test` | Run Rust unit and integration tests (also exports TS bindings) |
-| `cargo test --test per_app_integration bench_per_app_scaling -- --ignored --nocapture` | Benchmark 100 / 1,000 / 5,000 sockets (`sock_diag` + `/proc` + engine) |
-| `cargo clippy --all-targets -- -D warnings` | Lint all Rust targets with warnings denied |
-| `cargo fmt --check` | Check Rust formatting |
-| `cargo build` | Build the Rust backend |
+Fluxus is strictly local, includes **no telemetry**, and performs **no automatic update checks**:
 
-## Roadmap
+- **Stored in `fluxus.db` (`~/.local/share/com.fluxus.app/`):** hour-aligned UTC interface and per-app byte deltas (`usage_hourly`, `app_usage_iface_hourly`), app metadata (`apps`), cap threshold markers (`cap_events`), and up to 200 alert records (`alerts`).
+- **Stored in `settings.json` (`~/.config/com.fluxus.app/`):** user preferences, data cap definitions, and rate alert rules.
+- **Never stored, exported, or logged:** packet payloads, URLs, remote IP addresses, remote ports, or hostnames. The **Connections** tab is live-only, and opt-in reverse DNS (`reverseDnsEnabled`) is **off by default**.
 
-- [x] **Phase 1:** project scaffold, interface totals, live graph, SQLite usage history, CSV/JSON export, settings & hardening
-- [x] **Phase 2:** per-app bandwidth (`sock_diag` + `/proc`), live Apps view, `.desktop` names & icons, SQLite v2 app history, hardening & docs
-- [x] **Phase 3 (3.1–3.5):** versioned settings & data management, interface-aware per-app stats, data caps & rate alerts, system tray & autostart, and on-demand Connection Inspector
-- [ ] **Stretch:** optional UDP capture helper, optional privileged helper for other users' processes, eBPF collector
+---
 
-## Contributing
+## Known Limitations
 
-This is a coursework project, but suggestions and issues are welcome. Open an issue before submitting large changes.
+- **TCP-only per-app attribution:** `NETLINK_SOCK_DIAG` lacks per-socket UDP byte counters on standard kernels. UDP/QUIC (HTTP/3, DNS, gaming, VoIP), L2/IP/TCP headers, and TCP retransmissions appear in interface totals and roll into **Other / unattributed**.
+- **Unprivileged `/proc` visibility:** Without root, Fluxus cannot read `/proc/<pid>/fd` for processes owned by other users; those sockets are grouped by UID (`root (system)`, `system services`, or username).
+- **Short-lived sockets:** Connections that open and close completely between 1-second polls disappear before the next netlink dump.
+- **Approximate per-interface app attribution:** Local-IP matching (`getifaddrs`) attributes VPN/tunnel sockets to the tunnel NIC (not the physical NIC) and maps unmatched/duplicate local IPs to `"unknown"` (see [docs/per-app-design.md](docs/per-app-design.md)).
+- **Half/quarter-hour timezone cap tolerance:** Hourly buckets are UTC-aligned while cap periods use local midnight; `:30` / `:45` offsets have an edge tolerance of at most 1 hour.
+- **Sandboxed icon paths:** Icon lookup enforces containment inside freedesktop icon-theme and pixmap roots; `.desktop` icons outside those paths fall back to the generic UI icon.
 
-## License
+---
 
-MIT. See [LICENSE](LICENSE) for details.
+## Troubleshooting
 
-## Acknowledgments
+- **No per-app data (`SOCK_DIAG_UNAVAILABLE`):** Your kernel or container may restrict `NETLINK_SOCK_DIAG` (`tcp_diag` module). Interface-level **Live** and **History** monitoring still works via `/proc/net/dev`.
+- **Tray icon missing on GNOME:** GNOME Shell removed built-in StatusNotifier support; install/enable `gnome-shell-extension-appindicator` (see [docs/tray-and-gnome.md](docs/tray-and-gnome.md)). Without it, Fluxus disables **Close to tray** so closing the window quits cleanly.
+- **No desktop notification popups:** If no D-Bus notification daemon is running (or desktop notifications are disabled in **Settings → Alerts**), Fluxus falls back to in-app `"fluxus://alert"` toasts and records alerts in the header **Alerts** popover.
 
-Inspired by GNOME System Monitor and [nethogs](https://github.com/raboof/nethogs).
+---
+
+## Contributing, Security & License
+
+- [Documentation Index](docs/index.md)
+- [Contributing Guide](CONTRIBUTING.md)
+- [Security Policy](SECURITY.md)
+- [MIT License](LICENSE)

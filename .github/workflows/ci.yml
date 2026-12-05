@@ -42,7 +42,13 @@ jobs:
           workspaces: "src-tauri"
 
       - name: Install npm dependencies
-        run: npm install
+        run: npm ci
+
+      - name: Check version consistency
+        run: npm run version:check
+
+      - name: Check documentation links
+        run: npm run docs:check
 
       - name: Lint frontend
         run: npm run lint

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Categories=Network;System;Monitor;
+Comment={{comment}}
+Exec={{exec}}
+Icon={{icon}}
+Name={{name}}
+StartupWMClass=fluxus
+Terminal=false
+Type=Application
+
