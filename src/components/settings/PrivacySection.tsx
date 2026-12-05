@@ -38,6 +38,20 @@ export function PrivacySection({ dbInfo }: PrivacySectionProps) {
         "UTC hour-aligned acknowledged TCP payload byte deltas per application and interface.",
     },
     {
+      label: "Data cap threshold events",
+      table: "cap_events",
+      count: counts ? counts.capEvents.toLocaleString() : "—",
+      detail:
+        "Deduplicated threshold crossings per cap period so restarts do not re-fire.",
+    },
+    {
+      label: "Fired alert history",
+      table: "alerts",
+      count: counts ? counts.alerts.toLocaleString() : "—",
+      detail:
+        "Up to 200 recent cap and rate alert titles, messages, and times.",
+    },
+    {
       label: "Database schema metadata",
       table: "meta",
       count: counts ? counts.meta.toLocaleString() : "—",

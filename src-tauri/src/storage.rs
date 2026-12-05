@@ -5,7 +5,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock as StdRwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -14,15 +14,16 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, backup::Backup, params}
 
 use crate::interfaces::InterfaceDelta;
 use crate::models::{
-    AppHourlyUsageRow, AppUsage, DayUsage, DbInfo, DbTableCounts, ExportFormat, ExportScope,
-    HourlyUsageRow, InterfaceUsage, MonthUsage, RestoreResult, TotalUsage, VacuumResult,
+    AlertKind, AlertRecord, AppHourlyUsageRow, AppUsage, CapScope, DayUsage, DbInfo, DbTableCounts,
+    ExportFormat, ExportScope, HourlyUsageRow, InterfaceUsage, MonthUsage, RestoreResult,
+    TotalUsage, VacuumResult,
 };
 use crate::per_app::AppDelta;
 
 /// Interval between periodic SQLite flushes.
 pub const FLUSH_INTERVAL: Duration = Duration::from_secs(10);
 const DAILY_PRUNE_INTERVAL: Duration = Duration::from_secs(86_400);
-const CURRENT_SCHEMA_VERSION: u32 = 3;
+const CURRENT_SCHEMA_VERSION: u32 = 4;
 const SECONDS_PER_HOUR: i64 = 3_600;
 const SECONDS_PER_DAY: i64 = 86_400;
 const SQLITE_MAGIC_HEADER: &[u8; 16] = b"SQLite format 3\0";
@@ -737,7 +738,7 @@ impl UsageStorage {
         Ok(iface_deleted + app_deleted)
     }
 
-    /// Removes all persisted interface and per-app usage rows while leaving schema metadata intact.
+    /// Removes all persisted usage rows, cap events, and alert history while leaving schema metadata intact.
     pub fn clear_usage(&self) -> anyhow::Result<()> {
         let mut conn = self
             .conn
@@ -752,8 +753,178 @@ impl UsageStorage {
             .context("clear app_usage_iface_hourly table")?;
         tx.execute("DELETE FROM apps", [])
             .context("clear apps table")?;
+        tx.execute("DELETE FROM cap_events", [])
+            .context("clear cap_events table")?;
+        tx.execute("DELETE FROM alerts", [])
+            .context("clear alerts table")?;
         tx.commit().context("commit clear_usage transaction")?;
         Ok(())
+    }
+
+    /// Sums persisted `(rx_bytes, tx_bytes)` over UTC hour buckets `[from_secs, to_secs)` for `scope`.
+    pub fn sum_usage_in_range(
+        &self,
+        from_secs: i64,
+        to_secs: i64,
+        scope: &CapScope,
+    ) -> anyhow::Result<(u64, u64)> {
+        if to_secs <= from_secs {
+            return Ok((0, 0));
+        }
+
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("storage mutex poisoned"))?;
+
+        let (rx, tx): (i64, i64) = match scope {
+            CapScope::Total => conn
+                .query_row(
+                    "SELECT COALESCE(SUM(rx_bytes), 0), COALESCE(SUM(tx_bytes), 0)
+                     FROM usage_hourly
+                     WHERE bucket_start >= ?1 AND bucket_start < ?2",
+                    params![from_secs, to_secs],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .context("query total cap range sum")?,
+            CapScope::Interface(iface) => conn
+                .query_row(
+                    "SELECT COALESCE(SUM(rx_bytes), 0), COALESCE(SUM(tx_bytes), 0)
+                     FROM usage_hourly
+                     WHERE interface = ?3 AND bucket_start >= ?1 AND bucket_start < ?2",
+                    params![from_secs, to_secs, iface],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .context("query interface cap range sum")?,
+            CapScope::App(app_id) => conn
+                .query_row(
+                    "SELECT COALESCE(SUM(rx_bytes), 0), COALESCE(SUM(tx_bytes), 0)
+                     FROM app_usage_iface_hourly
+                     WHERE app_id = ?3 AND bucket_start >= ?1 AND bucket_start < ?2",
+                    params![from_secs, to_secs, app_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .context("query app cap range sum")?,
+        };
+
+        Ok((i64_to_u64(rx), i64_to_u64(tx)))
+    }
+
+    /// Records a cap threshold crossing if not already recorded for `(cap_id, period_start_secs, threshold)`.
+    ///
+    /// Returns `true` when this call inserted a new row (meaning the alert should fire).
+    pub fn record_cap_event_if_new(
+        &self,
+        cap_id: &str,
+        period_start_secs: i64,
+        threshold: u8,
+        fired_at_ms: i64,
+    ) -> anyhow::Result<bool> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("storage mutex poisoned"))?;
+        let inserted = conn
+            .execute(
+                "INSERT OR IGNORE INTO cap_events (cap_id, period_start, threshold, fired_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![cap_id, period_start_secs, i64::from(threshold), fired_at_ms],
+            )
+            .context("insert cap_event")?;
+        Ok(inserted > 0)
+    }
+
+    /// Persists an [`AlertRecord`] and trims history to at most `max_keep` newest rows.
+    pub fn insert_alert_and_prune(
+        &self,
+        alert: &AlertRecord,
+        max_keep: usize,
+    ) -> anyhow::Result<()> {
+        let kind_str = match alert.kind {
+            AlertKind::Cap => "cap",
+            AlertKind::Rate => "rate",
+        };
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("storage mutex poisoned"))?;
+        let tx = conn.transaction().context("begin insert alert tx")?;
+        tx.execute(
+            "INSERT OR REPLACE INTO alerts (id, kind, title, message, fired_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                alert.id,
+                kind_str,
+                alert.title,
+                alert.message,
+                alert.fired_at_ms
+            ],
+        )
+        .context("insert alert row")?;
+
+        let keep = i64::try_from(max_keep).unwrap_or(200);
+        tx.execute(
+            "DELETE FROM alerts
+             WHERE id NOT IN (
+                 SELECT id FROM alerts ORDER BY fired_at DESC, rowid DESC LIMIT ?1
+             )",
+            params![keep],
+        )
+        .context("prune old alerts")?;
+        tx.commit().context("commit insert alert tx")?;
+        Ok(())
+    }
+
+    /// Returns up to `limit` most recent [`AlertRecord`] entries ordered newest first.
+    pub fn list_alerts(&self, limit: usize) -> anyhow::Result<Vec<AlertRecord>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("storage mutex poisoned"))?;
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT id, kind, title, message, fired_at
+                 FROM alerts
+                 ORDER BY fired_at DESC, rowid DESC
+                 LIMIT ?1",
+            )
+            .context("prepare list_alerts")?;
+        let limit_i64 = i64::try_from(limit).unwrap_or(200);
+        let rows = stmt
+            .query_map(params![limit_i64], |row| {
+                let id: String = row.get(0)?;
+                let kind_str: String = row.get(1)?;
+                let title: String = row.get(2)?;
+                let message: String = row.get(3)?;
+                let fired_at_ms: i64 = row.get(4)?;
+                let kind = if kind_str == "rate" {
+                    AlertKind::Rate
+                } else {
+                    AlertKind::Cap
+                };
+                Ok(AlertRecord {
+                    id,
+                    kind,
+                    title,
+                    message,
+                    fired_at_ms,
+                })
+            })
+            .context("execute list_alerts")?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .context("collect list_alerts rows")
+    }
+
+    /// Deletes all persisted alert history entries, returning the number of rows removed.
+    pub fn clear_alerts(&self) -> anyhow::Result<u64> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("storage mutex poisoned"))?;
+        let deleted = conn
+            .execute("DELETE FROM alerts", [])
+            .context("clear alerts table")?;
+        Ok(deleted as u64)
     }
 
     /// Returns file size, table row counts, bucket time bounds, and schema version for this database.
@@ -777,6 +948,8 @@ impl UsageStorage {
         let usage_hourly = query_table_count(&conn, "usage_hourly")?;
         let apps = query_table_count(&conn, "apps")?;
         let app_usage_iface_hourly = query_table_count(&conn, "app_usage_iface_hourly")?;
+        let cap_events = query_table_count(&conn, "cap_events")?;
+        let alerts = query_table_count(&conn, "alerts")?;
         let meta = query_table_count(&conn, "meta")?;
 
         let (oldest_sec, newest_sec): (Option<i64>, Option<i64>) = conn
@@ -802,6 +975,8 @@ impl UsageStorage {
                 usage_hourly,
                 apps,
                 app_usage_iface_hourly,
+                cap_events,
+                alerts,
                 meta,
             },
             oldest_bucket_ms: oldest_sec.map(|s| s.saturating_mul(1_000)),
@@ -1076,6 +1251,17 @@ impl UsageStorage {
 
 /// Callback invoked when the background writer hits a non-fatal persistence error.
 pub type StorageWarningCallback = Arc<dyn Fn(&str) + Send + Sync>;
+/// Callback invoked after the background writer commits a non-empty or periodic flush.
+pub type StorageFlushCallback = Arc<dyn Fn() + Send + Sync>;
+
+/// Thread-safe snapshot of unflushed in-memory deltas held by [`StorageWriter`].
+#[derive(Debug, Clone, Default)]
+pub struct PendingUsageSnapshot {
+    /// Unflushed `(bucket_start, interface) -> (rx_bytes, tx_bytes)` deltas.
+    pub ifaces: HashMap<(i64, String), (u64, u64)>,
+    /// Unflushed `(bucket_start, app_id, interface) -> (rx_bytes, tx_bytes)` deltas.
+    pub app_buckets: HashMap<(i64, String, String), (u64, u64)>,
+}
 
 enum WriterMsg {
     Record {
@@ -1096,6 +1282,8 @@ pub struct StorageWriter {
     tx: Mutex<Option<mpsc::Sender<WriterMsg>>>,
     thread: Mutex<Option<JoinHandle<()>>>,
     retention_days: Arc<AtomicU32>,
+    pending_snapshot: Arc<StdRwLock<PendingUsageSnapshot>>,
+    on_flush: Arc<StdRwLock<Option<StorageFlushCallback>>>,
 }
 
 impl std::fmt::Debug for StorageWriter {
@@ -1139,17 +1327,48 @@ impl StorageWriter {
         let (tx, rx) = mpsc::channel::<WriterMsg>();
         let retention_days = Arc::new(AtomicU32::new(0));
         let thread_retention = Arc::clone(&retention_days);
+        let pending_snapshot = Arc::new(StdRwLock::new(PendingUsageSnapshot::default()));
+        let thread_snapshot = Arc::clone(&pending_snapshot);
+        let on_flush: Arc<StdRwLock<Option<StorageFlushCallback>>> = Arc::new(StdRwLock::new(None));
+        let thread_on_flush = Arc::clone(&on_flush);
 
         let thread = thread::Builder::new()
             .name("fluxus-storage-writer".to_string())
-            .spawn(move || writer_loop(storage, rx, flush_interval, thread_retention, on_warning))
+            .spawn(move || {
+                writer_loop(
+                    storage,
+                    rx,
+                    flush_interval,
+                    thread_retention,
+                    on_warning,
+                    thread_snapshot,
+                    thread_on_flush,
+                )
+            })
             .context("spawn storage writer thread")?;
 
         Ok(Self {
             tx: Mutex::new(Some(tx)),
             thread: Mutex::new(Some(thread)),
             retention_days,
+            pending_snapshot,
+            on_flush,
         })
+    }
+
+    /// Registers a callback invoked after every successful SQLite flush.
+    pub fn set_on_flush(&self, cb: StorageFlushCallback) {
+        if let Ok(mut guard) = self.on_flush.write() {
+            *guard = Some(cb);
+        }
+    }
+
+    /// Returns a cloned snapshot of unflushed deltas currently buffered in memory.
+    pub fn pending_snapshot(&self) -> PendingUsageSnapshot {
+        self.pending_snapshot
+            .read()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
     }
 
     /// Enqueues per-tick interface deltas without blocking on disk IO.
@@ -1329,12 +1548,28 @@ impl PendingDeltas {
     }
 }
 
+fn sync_pending_snapshot(snapshot: &StdRwLock<PendingUsageSnapshot>, pending: &PendingDeltas) {
+    if let Ok(mut guard) = snapshot.write() {
+        guard.ifaces = pending.ifaces.clone();
+        guard.app_buckets = pending.app_buckets.clone();
+    }
+}
+
+fn invoke_on_flush(on_flush: &StdRwLock<Option<StorageFlushCallback>>) {
+    let cb = on_flush.read().ok().and_then(|guard| guard.clone());
+    if let Some(cb) = cb {
+        cb();
+    }
+}
+
 fn writer_loop(
     storage: Arc<UsageStorage>,
     rx: mpsc::Receiver<WriterMsg>,
     flush_interval: Duration,
     retention_days: Arc<AtomicU32>,
     on_warning: Option<StorageWarningCallback>,
+    pending_snapshot: Arc<StdRwLock<PendingUsageSnapshot>>,
+    on_flush: Arc<StdRwLock<Option<StorageFlushCallback>>>,
 ) {
     let mut pending = PendingDeltas::default();
     let mut last_flush = Instant::now();
@@ -1349,10 +1584,15 @@ fn writer_loop(
                 deltas,
             }) => {
                 pending.accumulate_ifaces(timestamp_secs, deltas);
+                sync_pending_snapshot(&pending_snapshot, &pending);
                 if last_flush.elapsed() >= flush_interval && !storage.is_vacuum_busy() {
                     let res =
                         flush_and_prune(&storage, &mut pending, &retention_days, &mut last_prune);
+                    sync_pending_snapshot(&pending_snapshot, &pending);
                     notify_flush_result(&res, &mut last_error, on_warning.as_ref());
+                    if res.is_ok() {
+                        invoke_on_flush(&on_flush);
+                    }
                     last_flush = Instant::now();
                 }
             }
@@ -1361,29 +1601,40 @@ fn writer_loop(
                 deltas,
             }) => {
                 pending.accumulate_apps(timestamp_secs, deltas);
+                sync_pending_snapshot(&pending_snapshot, &pending);
                 if last_flush.elapsed() >= flush_interval && !storage.is_vacuum_busy() {
                     let res =
                         flush_and_prune(&storage, &mut pending, &retention_days, &mut last_prune);
+                    sync_pending_snapshot(&pending_snapshot, &pending);
                     notify_flush_result(&res, &mut last_error, on_warning.as_ref());
+                    if res.is_ok() {
+                        invoke_on_flush(&on_flush);
+                    }
                     last_flush = Instant::now();
                 }
             }
             Ok(WriterMsg::Flush(ack)) => {
                 drain_pending_records(&rx, &mut pending);
                 let res = flush_pending_only(&storage, &mut pending);
+                sync_pending_snapshot(&pending_snapshot, &pending);
                 notify_flush_result(&res, &mut last_error, on_warning.as_ref());
+                if res.is_ok() {
+                    invoke_on_flush(&on_flush);
+                }
                 last_flush = Instant::now();
                 let _ = ack.send(res.map_err(|err| err.to_string()));
             }
             Ok(WriterMsg::ClearPending(ack)) => {
                 drain_pending_records(&rx, &mut pending);
                 pending.clear();
+                sync_pending_snapshot(&pending_snapshot, &pending);
                 last_flush = Instant::now();
                 let _ = ack.send(Ok(()));
             }
             Ok(WriterMsg::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
                 drain_pending_records(&rx, &mut pending);
                 let res = flush_pending_only(&storage, &mut pending);
+                sync_pending_snapshot(&pending_snapshot, &pending);
                 notify_flush_result(&res, &mut last_error, on_warning.as_ref());
                 break;
             }
@@ -1391,7 +1642,11 @@ fn writer_loop(
                 if !storage.is_vacuum_busy() {
                     let res =
                         flush_and_prune(&storage, &mut pending, &retention_days, &mut last_prune);
+                    sync_pending_snapshot(&pending_snapshot, &pending);
                     notify_flush_result(&res, &mut last_error, on_warning.as_ref());
+                    if res.is_ok() {
+                        invoke_on_flush(&on_flush);
+                    }
                     last_flush = Instant::now();
                 }
             }
@@ -1592,11 +1847,40 @@ fn migrate(conn: &mut Connection) -> anyhow::Result<()> {
         }
 
         tx.execute(
-            "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?1)",
-            params![CURRENT_SCHEMA_VERSION.to_string()],
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '3')",
+            [],
         )
         .context("write schema_version v3")?;
         tx.commit().context("commit v3 schema migration")?;
+    }
+
+    if current_version < 4 {
+        let tx = conn.transaction().context("begin v4 schema migration")?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS cap_events (
+                 cap_id       TEXT    NOT NULL,
+                 period_start INTEGER NOT NULL,
+                 threshold    INTEGER NOT NULL,
+                 fired_at     INTEGER NOT NULL,
+                 PRIMARY KEY (cap_id, period_start, threshold)
+             );
+             CREATE TABLE IF NOT EXISTS alerts (
+                 id       TEXT    PRIMARY KEY,
+                 kind     TEXT    NOT NULL,
+                 title    TEXT    NOT NULL,
+                 message  TEXT    NOT NULL,
+                 fired_at INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_alerts_fired_at
+                 ON alerts(fired_at DESC);",
+        )
+        .context("create v4 cap_events and alerts tables")?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?1)",
+            params![CURRENT_SCHEMA_VERSION.to_string()],
+        )
+        .context("write schema_version v4")?;
+        tx.commit().context("commit v4 schema migration")?;
     }
 
     Ok(())
@@ -1781,6 +2065,25 @@ pub fn validate_backup_file(src_path: &Path) -> anyhow::Result<u32> {
                 ],
             )?;
         }
+    }
+
+    if schema_version >= 4 {
+        if !tables.contains("cap_events") {
+            anyhow::bail!("Backup database is missing required table \"cap_events\"");
+        }
+        verify_table_columns(
+            &conn,
+            "cap_events",
+            &["cap_id", "period_start", "threshold", "fired_at"],
+        )?;
+        if !tables.contains("alerts") {
+            anyhow::bail!("Backup database is missing required table \"alerts\"");
+        }
+        verify_table_columns(
+            &conn,
+            "alerts",
+            &["id", "kind", "title", "message", "fired_at"],
+        )?;
     }
 
     Ok(schema_version)
@@ -2865,6 +3168,8 @@ mod tests {
         assert_eq!(info.row_counts.usage_hourly, 1);
         assert_eq!(info.row_counts.apps, 1);
         assert_eq!(info.row_counts.app_usage_iface_hourly, 1);
+        assert_eq!(info.row_counts.cap_events, 0);
+        assert_eq!(info.row_counts.alerts, 0);
         assert_eq!(info.row_counts.meta, 1);
         assert_eq!(info.oldest_bucket_ms, Some(3_600_000));
         assert_eq!(info.newest_bucket_ms, Some(7_200_000));
@@ -3235,7 +3540,7 @@ mod tests {
                     |r| r.get(0),
                 )
                 .expect("schema_version");
-            assert_eq!(version, "3");
+            assert_eq!(version, CURRENT_SCHEMA_VERSION.to_string());
             let old_exists: i64 = conn
                 .query_row(
                     "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'app_usage_hourly'",

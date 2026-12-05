@@ -16,6 +16,10 @@ use crate::models::{
 use crate::sampler::{MAX_INTERVAL_MS, MIN_INTERVAL_MS, clamp_interval_ms};
 
 const ZONEINFO_DIR: &str = "/usr/share/zoneinfo";
+/// Maximum number of configured data caps kept in settings.
+pub const MAX_DATA_CAPS: usize = 20;
+/// Maximum number of configured rate alert rules kept in settings.
+pub const MAX_ALERT_RULES: usize = 20;
 static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Non-fatal warning generated while loading or migrating `settings.json`.
@@ -158,6 +162,18 @@ impl SettingsStore {
         }
         if let Some(dismissed_banners) = patch.dismissed_banners {
             next.dismissed_banners = dismissed_banners;
+        }
+        if let Some(billing_cycle_day) = patch.billing_cycle_day {
+            next.billing_cycle_day = billing_cycle_day;
+        }
+        if let Some(week_start) = patch.week_start {
+            next.week_start = week_start;
+        }
+        if let Some(data_caps) = patch.data_caps {
+            next.data_caps = data_caps;
+        }
+        if let Some(alert_rules) = patch.alert_rules {
+            next.alert_rules = alert_rules;
         }
 
         let adjusted = validate_and_normalize(&mut next);
@@ -344,6 +360,15 @@ fn parse_settings_str(raw: &str, path: &Path, warnings: &mut Vec<SettingsLoadWar
         &mut settings.dismissed_banners,
         &mut fallbacks,
     );
+    parse_field(
+        map,
+        "billingCycleDay",
+        &mut settings.billing_cycle_day,
+        &mut fallbacks,
+    );
+    parse_field(map, "weekStart", &mut settings.week_start, &mut fallbacks);
+    parse_field(map, "dataCaps", &mut settings.data_caps, &mut fallbacks);
+    parse_field(map, "alertRules", &mut settings.alert_rules, &mut fallbacks);
 
     let adjustments = validate_and_normalize(&mut settings);
     if !fallbacks.is_empty() || !adjustments.is_empty() {
@@ -452,6 +477,125 @@ pub fn validate_and_normalize(settings: &mut Settings) -> Vec<FieldAdjustment> {
         adjusted.push(FieldAdjustment {
             field: "dismissedBanners".to_string(),
             reason: "Removed empty or duplicate banner entries".to_string(),
+        });
+    }
+
+    let clamped_cycle_day = settings.billing_cycle_day.clamp(1, 31);
+    if clamped_cycle_day != settings.billing_cycle_day {
+        settings.billing_cycle_day = clamped_cycle_day;
+        adjusted.push(FieldAdjustment {
+            field: "billingCycleDay".to_string(),
+            reason: format!("Clamped billing cycle day to 1..=31 ({clamped_cycle_day})"),
+        });
+    }
+
+    let mut caps_adjusted = false;
+    if settings.data_caps.len() > MAX_DATA_CAPS {
+        settings.data_caps.truncate(MAX_DATA_CAPS);
+        caps_adjusted = true;
+    }
+    let mut seen_cap_ids = HashSet::new();
+    for (idx, cap) in settings.data_caps.iter_mut().enumerate() {
+        let trimmed_id = cap.id.trim().to_string();
+        if trimmed_id.is_empty() || !seen_cap_ids.insert(trimmed_id.clone()) {
+            let mut candidate = format!("cap-{}", idx + 1);
+            let mut suffix = 1usize;
+            while !seen_cap_ids.insert(candidate.clone()) {
+                suffix += 1;
+                candidate = format!("cap-{}-{suffix}", idx + 1);
+            }
+            cap.id = candidate;
+            caps_adjusted = true;
+        } else if trimmed_id != cap.id {
+            cap.id = trimmed_id;
+            caps_adjusted = true;
+        }
+
+        let trimmed_name = cap.name.trim().to_string();
+        if trimmed_name.is_empty() {
+            cap.name = format!("Data cap {}", idx + 1);
+            caps_adjusted = true;
+        } else if trimmed_name != cap.name {
+            cap.name = trimmed_name;
+            caps_adjusted = true;
+        }
+
+        if cap.limit_bytes == 0 {
+            cap.limit_bytes = 1;
+            caps_adjusted = true;
+        }
+
+        let mut thresholds: Vec<u8> = cap
+            .thresholds_percent
+            .iter()
+            .copied()
+            .filter(|&t| t > 0)
+            .collect();
+        thresholds.sort_unstable();
+        thresholds.dedup();
+        if thresholds.is_empty() {
+            thresholds = vec![80, 100];
+        }
+        if thresholds != cap.thresholds_percent {
+            cap.thresholds_percent = thresholds;
+            caps_adjusted = true;
+        }
+    }
+    if caps_adjusted {
+        adjusted.push(FieldAdjustment {
+            field: "dataCaps".to_string(),
+            reason: format!(
+                "Normalized cap IDs, names, limits, thresholds, and max count ({MAX_DATA_CAPS})"
+            ),
+        });
+    }
+
+    let mut rules_adjusted = false;
+    if settings.alert_rules.len() > MAX_ALERT_RULES {
+        settings.alert_rules.truncate(MAX_ALERT_RULES);
+        rules_adjusted = true;
+    }
+    let mut seen_rule_ids = HashSet::new();
+    for (idx, rule) in settings.alert_rules.iter_mut().enumerate() {
+        let trimmed_id = rule.id.trim().to_string();
+        if trimmed_id.is_empty() || !seen_rule_ids.insert(trimmed_id.clone()) {
+            let mut candidate = format!("rule-{}", idx + 1);
+            let mut suffix = 1usize;
+            while !seen_rule_ids.insert(candidate.clone()) {
+                suffix += 1;
+                candidate = format!("rule-{}-{suffix}", idx + 1);
+            }
+            rule.id = candidate;
+            rules_adjusted = true;
+        } else if trimmed_id != rule.id {
+            rule.id = trimmed_id;
+            rules_adjusted = true;
+        }
+
+        let trimmed_name = rule.name.trim().to_string();
+        if trimmed_name.is_empty() {
+            rule.name = format!("Rate rule {}", idx + 1);
+            rules_adjusted = true;
+        } else if trimmed_name != rule.name {
+            rule.name = trimmed_name;
+            rules_adjusted = true;
+        }
+
+        if rule.threshold_bytes_per_sec == 0 {
+            rule.threshold_bytes_per_sec = 1;
+            rules_adjusted = true;
+        }
+        if rule.duration_secs == 0 {
+            rule.duration_secs = 1;
+            rules_adjusted = true;
+        }
+    }
+    if rules_adjusted {
+        adjusted.push(FieldAdjustment {
+            field: "alertRules".to_string(),
+            reason: format!(
+                "Normalized rule IDs, names, thresholds, durations, and max count ({MAX_ALERT_RULES})"
+            ),
         });
     }
 

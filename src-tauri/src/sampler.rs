@@ -7,6 +7,7 @@ use tokio::sync::{Notify, RwLock, watch};
 use tokio::time::MissedTickBehavior;
 
 use crate::app_identity::DesktopIndexStore;
+use crate::caps::AlertManager;
 use crate::ifaddrs::{self, IfAddrMap};
 use crate::interfaces::{self, RateCalculator, RawReading};
 use crate::models::{AppsTick, NetworkTick, PerAppStatus, WarningEvent};
@@ -226,6 +227,7 @@ pub fn spawn(
     storage_writer: Option<Arc<StorageWriter>>,
     warnings: Arc<WarningState>,
     desktop_index: Arc<DesktopIndexStore>,
+    alert_manager: Option<Arc<AlertManager>>,
 ) -> SamplerHandle {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (interval_tx, interval_rx) = watch::channel(clamp_interval_ms(initial_interval_ms));
@@ -242,6 +244,7 @@ pub fn spawn(
     let loop_writer = storage_writer.clone();
     let loop_running = Arc::clone(&sampler_running);
     let emit_app = app.clone();
+    let net_alerts = alert_manager.clone();
     let warn_app = app.clone();
     let warn_state = Arc::clone(&warnings);
     tauri::async_runtime::spawn(run_loop(
@@ -252,9 +255,13 @@ pub fn spawn(
         loop_running,
         interfaces::read_interfaces,
         move |tick| {
-            emit_app
+            let res = emit_app
                 .emit(NETWORK_TICK_EVENT, tick)
-                .map_err(|err| err.to_string())
+                .map_err(|err| err.to_string());
+            if let Some(alerts) = &net_alerts {
+                alerts.evaluate_network_tick(tick);
+            }
+            res
         },
         move |code, message| {
             emit_warning(&warn_app, &warn_state, code, message);
@@ -275,13 +282,18 @@ pub fn spawn(
         desktop_index,
     };
     let apps_emit_app = app.clone();
+    let apps_alerts = alert_manager;
     let apps_warn_app = app;
     tauri::async_runtime::spawn(run_apps_loop(
         apps_ctx,
         move |tick| {
-            apps_emit_app
+            let res = apps_emit_app
                 .emit(NETWORK_APPS_EVENT, tick)
-                .map_err(|err| err.to_string())
+                .map_err(|err| err.to_string());
+            if let Some(alerts) = &apps_alerts {
+                alerts.evaluate_apps_tick(tick);
+            }
+            res
         },
         move |code, message| {
             emit_warning(&apps_warn_app, &warnings, code, message);

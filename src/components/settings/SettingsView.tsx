@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { RefreshCw } from "lucide-react";
 import { AboutSection } from "@/components/settings/AboutSection";
+import { AlertsSection } from "@/components/settings/AlertsSection";
 import { DataManagementSection } from "@/components/settings/DataManagementSection";
 import { GeneralSettingsSection } from "@/components/settings/GeneralSettingsSection";
 import { PrivacySection } from "@/components/settings/PrivacySection";
@@ -116,6 +117,7 @@ export function SettingsView({ isActive }: SettingsViewProps) {
       </div>
 
       <GeneralSettingsSection />
+      <AlertsSection />
       <DataManagementSection
         dbInfo={dbInfo}
         dbError={dbError}

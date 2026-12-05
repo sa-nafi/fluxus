@@ -1,5 +1,7 @@
 import { useState } from "react";
 import { Settings as SettingsIcon } from "lucide-react";
+import { AlertToaster } from "@/components/AlertToaster";
+import { AlertsPopover } from "@/components/AlertsPopover";
 import { AppsView } from "@/components/apps/AppsView";
 import { Dashboard } from "@/components/Dashboard";
 import { HistoryView } from "@/components/history/HistoryView";
@@ -8,6 +10,7 @@ import { SettingsView } from "@/components/settings/SettingsView";
 import { StatusBadge } from "@/components/StatusBadge";
 import { WarningToaster } from "@/components/WarningToaster";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { useAlertsFeed } from "@/hooks/useAlertsFeed";
 import { useAppsFeed } from "@/hooks/useAppsFeed";
 import { useNetworkFeed } from "@/hooks/useNetworkFeed";
 
@@ -16,6 +19,7 @@ type AppTab = "live" | "apps" | "history" | "settings";
 function App() {
   useNetworkFeed();
   useAppsFeed();
+  useAlertsFeed();
   const [activeTab, setActiveTab] = useState<AppTab>("live");
 
   return (
@@ -51,6 +55,7 @@ function App() {
               </TabsTrigger>
             </TabsList>
             {activeTab === "live" && <InterfaceSelect />}
+            <AlertsPopover />
           </div>
         </div>
       </header>
@@ -78,6 +83,7 @@ function App() {
         </TabsContent>
       </main>
 
+      <AlertToaster />
       <WarningToaster />
     </Tabs>
   );

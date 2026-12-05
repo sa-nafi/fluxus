@@ -6,6 +6,8 @@ use tracing_subscriber::EnvFilter;
 
 /// Application identity and UID fallback resolution.
 pub mod app_identity;
+/// Data cap period math, threshold evaluation, and rate alert tracking.
+pub mod caps;
 /// Tauri IPC commands exposed to the frontend.
 pub mod commands;
 /// Local IP address-to-interface mapping via `getifaddrs`.
@@ -43,6 +45,7 @@ pub fn run() {
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
         .setup(|app| {
             let app_data_dir = app.path().app_data_dir()?;
             let app_config_dir = app.path().app_config_dir()?;
@@ -145,6 +148,32 @@ pub fn run() {
                 &desktop_index,
             )));
 
+            let alert_manager = Arc::new(caps::AlertManager::new(
+                storage_state.0.clone(),
+                writer.clone(),
+                Arc::clone(&settings_store),
+                Some(app.handle().clone()),
+            ));
+
+            if let Some(ref writer_handle) = writer {
+                let flush_alerts = Arc::clone(&alert_manager);
+                writer_handle.set_on_flush(Arc::new(move || {
+                    if let Err(err) = flush_alerts.evaluate_caps() {
+                        tracing::warn!(error = %err, "cap evaluation after storage flush failed");
+                    }
+                }));
+            }
+
+            let startup_alerts = Arc::clone(&alert_manager);
+            tauri::async_runtime::spawn(async move {
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Err(err) = startup_alerts.evaluate_caps() {
+                        tracing::warn!(error = %err, "startup cap evaluation failed");
+                    }
+                })
+                .await;
+            });
+
             let sampler = sampler::spawn(
                 app.handle().clone(),
                 initial_settings.sample_interval_ms,
@@ -152,6 +181,7 @@ pub fn run() {
                 writer,
                 Arc::clone(&warnings),
                 Arc::clone(&desktop_index),
+                Some(Arc::clone(&alert_manager)),
             );
 
             app.manage(settings_store);
@@ -160,6 +190,7 @@ pub fn run() {
             app.manage(storage_state);
             app.manage(desktop_index);
             app.manage(icon_resolver);
+            app.manage(alert_manager);
             app.manage(sampler);
             Ok(())
         })
@@ -182,6 +213,9 @@ pub fn run() {
             commands::backup_database,
             commands::restore_database,
             commands::get_diagnostics,
+            commands::get_cap_status,
+            commands::get_alerts,
+            commands::clear_alerts,
             commands::get_total_usage,
             commands::get_usage_by_day,
             commands::get_usage_by_month,

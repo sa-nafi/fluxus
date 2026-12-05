@@ -5,11 +5,12 @@ use std::sync::Arc;
 use tauri::{AppHandle, Emitter, State};
 
 use crate::app_identity::{AppIconResolver, DesktopIndexStore};
+use crate::caps::{AlertManager, MAX_ALERT_HISTORY};
 use crate::interfaces;
 use crate::models::{
-    AppUsage, AppsTick, DayUsage, DbInfo, DiagnosticsInfo, ExportFormat, ExportScope,
-    InterfaceUsage, MonthUsage, NetworkTick, RestoreResult, Settings, SettingsPatch, TotalUsage,
-    UpdateSettingsResult, VacuumResult, WarningEvent,
+    AlertRecord, AppUsage, AppsTick, CapStatus, DayUsage, DbInfo, DiagnosticsInfo, ExportFormat,
+    ExportScope, InterfaceUsage, MonthUsage, NetworkTick, RestoreResult, Settings, SettingsPatch,
+    TotalUsage, UpdateSettingsResult, VacuumResult, WarningEvent,
 };
 use crate::sampler::{SETTINGS_CHANGED_EVENT, SamplerHandle, WarningState};
 use crate::settings::SettingsStore;
@@ -67,12 +68,13 @@ pub async fn set_exclude_loopback(
     app: AppHandle,
     sampler: State<'_, SamplerHandle>,
     store: State<'_, Arc<SettingsStore>>,
+    alerts: State<'_, Arc<AlertManager>>,
 ) -> Result<(), String> {
     let patch = SettingsPatch {
         exclude_loopback: Some(exclude),
         ..SettingsPatch::default()
     };
-    update_settings(patch, app, sampler, store).await?;
+    update_settings(patch, app, sampler, store, alerts).await?;
     Ok(())
 }
 
@@ -124,12 +126,13 @@ pub async fn set_sample_interval(
     app: AppHandle,
     sampler: State<'_, SamplerHandle>,
     store: State<'_, Arc<SettingsStore>>,
+    alerts: State<'_, Arc<AlertManager>>,
 ) -> Result<(), String> {
     let patch = SettingsPatch {
         sample_interval_ms: Some(ms),
         ..SettingsPatch::default()
     };
-    update_settings(patch, app, sampler, store).await?;
+    update_settings(patch, app, sampler, store, alerts).await?;
     Ok(())
 }
 
@@ -154,6 +157,7 @@ pub async fn update_settings(
     app: AppHandle,
     sampler: State<'_, SamplerHandle>,
     store: State<'_, Arc<SettingsStore>>,
+    alerts: State<'_, Arc<AlertManager>>,
 ) -> Result<UpdateSettingsResult, String> {
     let store = Arc::clone(&*store);
     let result = tokio::task::spawn_blocking(move || store.update_patch(patch))
@@ -163,6 +167,13 @@ pub async fn update_settings(
 
     apply_live_settings(&sampler, &result.settings)?;
     emit_settings_changed(&app, &result.settings);
+    let alerts_eval = Arc::clone(&*alerts);
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Err(err) = alerts_eval.evaluate_caps() {
+            tracing::warn!(error = %err, "cap evaluation after settings update failed");
+        }
+    })
+    .await;
     Ok(result)
 }
 
@@ -173,6 +184,7 @@ pub async fn reset_settings(
     app: AppHandle,
     sampler: State<'_, SamplerHandle>,
     store: State<'_, Arc<SettingsStore>>,
+    alerts: State<'_, Arc<AlertManager>>,
 ) -> Result<Settings, String> {
     let store = Arc::clone(&*store);
     let defaults = tokio::task::spawn_blocking(move || store.reset())
@@ -182,7 +194,44 @@ pub async fn reset_settings(
 
     apply_live_settings(&sampler, &defaults)?;
     emit_settings_changed(&app, &defaults);
+    let alerts_eval = Arc::clone(&*alerts);
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Err(err) = alerts_eval.evaluate_caps() {
+            tracing::warn!(error = %err, "cap evaluation after settings reset failed");
+        }
+    })
+    .await;
     Ok(defaults)
+}
+
+/// Returns the latest evaluated status for all enabled data caps.
+#[tauri::command]
+pub fn get_cap_status(alerts: State<'_, Arc<AlertManager>>) -> Vec<CapStatus> {
+    alerts.latest_cap_statuses()
+}
+
+/// Returns up to 200 most recent fired cap and rate alerts.
+#[tauri::command]
+pub async fn get_alerts(storage: State<'_, StorageState>) -> Result<Vec<AlertRecord>, String> {
+    let Some(db) = storage.0.clone() else {
+        return Ok(Vec::new());
+    };
+    tokio::task::spawn_blocking(move || {
+        db.list_alerts(MAX_ALERT_HISTORY).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|err| format!("get alerts task failed: {err}"))?
+}
+
+/// Clears all persisted alert history entries, returning the number removed.
+#[tauri::command]
+pub async fn clear_alerts(storage: State<'_, StorageState>) -> Result<u64, String> {
+    let Some(db) = storage.0.clone() else {
+        return Ok(0);
+    };
+    tokio::task::spawn_blocking(move || db.clear_alerts().map_err(|e| e.to_string()))
+        .await
+        .map_err(|err| format!("clear alerts task failed: {err}"))?
 }
 
 async fn run_storage_query<T, F>(
@@ -486,6 +535,7 @@ pub async fn reset_usage_data(
     confirmation_token: String,
     sampler: State<'_, SamplerHandle>,
     storage: State<'_, StorageState>,
+    alerts: State<'_, Arc<AlertManager>>,
 ) -> Result<(), String> {
     verify_reset_token(&confirmation_token)?;
 
@@ -501,7 +551,16 @@ pub async fn reset_usage_data(
         db.clear_usage().map_err(|err| err.to_string())
     })
     .await
-    .map_err(|err| format!("reset usage task failed: {err}"))?
+    .map_err(|err| format!("reset usage task failed: {err}"))??;
+
+    let alerts_eval = Arc::clone(&*alerts);
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Err(err) = alerts_eval.evaluate_caps() {
+            tracing::warn!(error = %err, "cap evaluation after reset failed");
+        }
+    })
+    .await;
+    Ok(())
 }
 
 /// Returns privacy-safe runtime diagnostics without hostnames, usernames, or IP addresses.

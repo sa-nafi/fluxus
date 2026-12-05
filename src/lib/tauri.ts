@@ -1,8 +1,10 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
+import type { AlertRecord } from "@/types/generated/AlertRecord";
 import type { AppUsage } from "@/types/generated/AppUsage";
 import type { AppsTick } from "@/types/generated/AppsTick";
+import type { CapStatus } from "@/types/generated/CapStatus";
 import type { DayUsage } from "@/types/generated/DayUsage";
 import type { DbInfo } from "@/types/generated/DbInfo";
 import type { DiagnosticsInfo } from "@/types/generated/DiagnosticsInfo";
@@ -27,6 +29,10 @@ export const NETWORK_APPS_EVENT = "network://apps";
 export const WARNING_EVENT = "fluxus://warning";
 /** Tauri event emitted whenever application settings change. */
 export const SETTINGS_CHANGED_EVENT = "settings://changed";
+/** Tauri event emitted after each data cap evaluation (`CapStatus[]`). */
+export const NETWORK_CAPS_EVENT = "network://caps";
+/** Tauri event emitted when a cap threshold or rate alert fires (`AlertRecord`). */
+export const FLUXUS_ALERT_EVENT = "fluxus://alert";
 
 /** Returns the most recent network tick, or a zeroed tick if none has been sampled yet. */
 export function getSnapshot(): Promise<NetworkTick> {
@@ -320,4 +326,31 @@ export function writeExportFile(
     scope,
     interface: iface,
   });
+}
+
+/** Returns the latest evaluated data cap statuses. */
+export function getCapStatus(): Promise<CapStatus[]> {
+  return invoke<CapStatus[]>("get_cap_status");
+}
+
+/** Returns up to 200 most recent fired cap and rate alerts. */
+export function getAlerts(): Promise<AlertRecord[]> {
+  return invoke<AlertRecord[]>("get_alerts");
+}
+
+/** Clears all persisted alert history entries, returning the count removed. */
+export function clearAlerts(): Promise<number> {
+  return invoke<number>("clear_alerts");
+}
+
+/** Subscribes to `"network://caps"` events. */
+export function onCapsUpdate(
+  cb: (statuses: CapStatus[]) => void,
+): Promise<UnlistenFn> {
+  return listen<CapStatus[]>(NETWORK_CAPS_EVENT, (event) => cb(event.payload));
+}
+
+/** Subscribes to `"fluxus://alert"` events. */
+export function onAlert(cb: (alert: AlertRecord) => void): Promise<UnlistenFn> {
+  return listen<AlertRecord>(FLUXUS_ALERT_EVENT, (event) => cb(event.payload));
 }

@@ -270,6 +270,18 @@ fn default_notifications_enabled() -> bool {
     true
 }
 
+fn default_billing_cycle_day() -> u8 {
+    1
+}
+
+fn default_cap_thresholds() -> Vec<u8> {
+    vec![80, 100]
+}
+
+fn default_true() -> bool {
+    true
+}
+
 fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
 where
     T: Deserialize<'de>,
@@ -317,9 +329,18 @@ pub struct Settings {
     /// Identifiers of informational banners dismissed by the user.
     #[serde(default)]
     pub dismissed_banners: Vec<String>,
-    // Extension points for sub-phase 3.3 (Data caps & alerts):
-    // #[serde(default)] pub data_caps: Vec<DataCap>,
-    // #[serde(default)] pub alert_rules: Vec<AlertRule>,
+    /// Day of the month (`1..=31`, clamped to month length) on which billing-cycle caps reset.
+    #[serde(default = "default_billing_cycle_day")]
+    pub billing_cycle_day: u8,
+    /// First day of the week used for weekly data caps (`"monday"` or `"sunday"`).
+    #[serde(default)]
+    pub week_start: WeekStart,
+    /// Configured bandwidth data caps (evaluated after each storage flush; max 20).
+    #[serde(default)]
+    pub data_caps: Vec<DataCap>,
+    /// Configured real-time throughput alert rules (evaluated per tick; max 20).
+    #[serde(default)]
+    pub alert_rules: Vec<AlertRule>,
 }
 
 impl Default for Settings {
@@ -336,6 +357,10 @@ impl Default for Settings {
             autostart: false,
             notifications_enabled: default_notifications_enabled(),
             dismissed_banners: Vec::new(),
+            billing_cycle_day: default_billing_cycle_day(),
+            week_start: WeekStart::default(),
+            data_caps: Vec::new(),
+            alert_rules: Vec::new(),
         }
     }
 }
@@ -368,6 +393,239 @@ pub struct SettingsPatch {
     pub notifications_enabled: Option<bool>,
     /// Updated list of dismissed banner IDs.
     pub dismissed_banners: Option<Vec<String>>,
+    /// Updated billing cycle reset day (`1..=31`).
+    pub billing_cycle_day: Option<u8>,
+    /// Updated weekly cap start day.
+    pub week_start: Option<WeekStart>,
+    /// Updated list of configured data caps.
+    pub data_caps: Option<Vec<DataCap>>,
+    /// Updated list of configured rate alert rules.
+    pub alert_rules: Option<Vec<AlertRule>>,
+}
+
+/// First day of the week used for weekly data caps.
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(rename_all = "lowercase")]
+pub enum WeekStart {
+    /// Week begins on Monday.
+    #[default]
+    Monday,
+    /// Week begins on Sunday.
+    Sunday,
+}
+
+/// Traffic direction evaluated by a data cap or rate alert rule.
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(rename_all = "lowercase")]
+pub enum TrafficDirection {
+    /// Combined receive + transmit traffic.
+    #[default]
+    Total,
+    /// Receive (download) traffic only.
+    Download,
+    /// Transmit (upload) traffic only.
+    Upload,
+}
+
+/// Reset cadence for a configured data cap.
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(rename_all = "camelCase")]
+pub enum CapPeriod {
+    /// Resets daily at local midnight.
+    Daily,
+    /// Resets weekly at local midnight on `weekStart`.
+    Weekly,
+    /// Resets monthly on the 1st at local midnight.
+    #[default]
+    Monthly,
+    /// Resets monthly on `billingCycleDay` (clamped to month length) at local midnight.
+    BillingCycle,
+}
+
+/// Target scope for a data cap.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq, TS)]
+#[serde(tag = "kind", content = "target", rename_all = "camelCase")]
+#[ts(rename_all = "camelCase")]
+pub enum CapScope {
+    /// Host-wide aggregate across all non-loopback interfaces.
+    #[default]
+    Total,
+    /// Single network interface by name (e.g. `"wlan0"`).
+    Interface(String),
+    /// Single application by `appId`.
+    App(String),
+}
+
+/// User-configured bandwidth data cap persisted in `settings.json`.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, TS)]
+#[serde(default, rename_all = "camelCase")]
+#[ts(rename_all = "camelCase")]
+pub struct DataCap {
+    /// Stable unique identifier.
+    pub id: String,
+    /// Human-readable label shown in Live & Settings.
+    pub name: String,
+    /// Whether this cap is actively evaluated.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Traffic scope (`total`, `interface`, or `app`).
+    #[serde(default)]
+    pub scope: CapScope,
+    /// Traffic direction (`total`, `download`, or `upload`).
+    #[serde(default)]
+    pub direction: TrafficDirection,
+    /// Reset period (`daily`, `weekly`, `monthly`, or `billingCycle`).
+    #[serde(default)]
+    pub period: CapPeriod,
+    /// Usage limit in bytes.
+    #[ts(type = "number")]
+    pub limit_bytes: u64,
+    /// Percentage thresholds that trigger alerts (default `[80, 100]`).
+    #[serde(default = "default_cap_thresholds")]
+    pub thresholds_percent: Vec<u8>,
+}
+
+impl Default for DataCap {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            enabled: true,
+            scope: CapScope::Total,
+            direction: TrafficDirection::Total,
+            period: CapPeriod::Monthly,
+            limit_bytes: 50 * 1024 * 1024 * 1024,
+            thresholds_percent: default_cap_thresholds(),
+        }
+    }
+}
+
+/// Target scope for a real-time rate alert rule.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq, TS)]
+#[serde(tag = "kind", content = "target", rename_all = "camelCase")]
+#[ts(rename_all = "camelCase")]
+pub enum AlertScope {
+    /// Host-wide aggregate throughput.
+    #[default]
+    Total,
+    /// Single application by `appId`.
+    App(String),
+}
+
+/// User-configured sustained throughput alert rule persisted in `settings.json`.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, TS)]
+#[serde(default, rename_all = "camelCase")]
+#[ts(rename_all = "camelCase")]
+pub struct AlertRule {
+    /// Stable unique identifier.
+    pub id: String,
+    /// Human-readable label shown in Settings and alert messages.
+    pub name: String,
+    /// Whether this rule is actively evaluated.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Traffic scope (`total` or `app`).
+    #[serde(default)]
+    pub scope: AlertScope,
+    /// Traffic direction (`total`, `download`, or `upload`).
+    #[serde(default)]
+    pub direction: TrafficDirection,
+    /// Sustained throughput threshold in bytes per second.
+    #[ts(type = "number")]
+    pub threshold_bytes_per_sec: u64,
+    /// Minimum continuous duration in seconds above threshold before firing.
+    pub duration_secs: u32,
+    /// Minimum cooldown in seconds before re-firing.
+    pub cooldown_secs: u32,
+}
+
+impl Default for AlertRule {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            enabled: true,
+            scope: AlertScope::Total,
+            direction: TrafficDirection::Total,
+            threshold_bytes_per_sec: 10 * 1024 * 1024,
+            duration_secs: 10,
+            cooldown_secs: 300,
+        }
+    }
+}
+
+/// Current status level of a data cap.
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(rename_all = "lowercase")]
+pub enum CapState {
+    /// Usage is below all configured warning thresholds and under 100%.
+    #[default]
+    Ok,
+    /// Usage crossed at least one warning threshold below 100%.
+    Warning,
+    /// Usage reached or exceeded 100% of the cap limit.
+    Exceeded,
+}
+
+/// Live evaluation status for a single enabled [`DataCap`], emitted via `"network://caps"`.
+#[derive(Debug, Clone, Serialize, PartialEq, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(rename_all = "camelCase")]
+pub struct CapStatus {
+    /// Matching [`DataCap::id`].
+    pub cap_id: String,
+    /// Persisted + unflushed bytes used in the current period.
+    #[ts(type = "number")]
+    pub used_bytes: u64,
+    /// Configured cap limit in bytes.
+    #[ts(type = "number")]
+    pub limit_bytes: u64,
+    /// Percentage of `limit_bytes` used (`0.0..`).
+    pub percent: f64,
+    /// Current period start timestamp in UTC milliseconds (inclusive).
+    #[ts(type = "number")]
+    pub period_start_ms: i64,
+    /// Current period end timestamp in UTC milliseconds (exclusive).
+    #[ts(type = "number")]
+    pub period_end_ms: i64,
+    /// Derived status level (`ok`, `warning`, or `exceeded`).
+    pub state: CapState,
+    /// Linear end-of-period usage projection in bytes (available after >=10% of the period elapses).
+    #[ts(type = "number | null")]
+    pub projected_bytes: Option<u64>,
+}
+
+/// Origin category of a fired [`AlertRecord`].
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(rename_all = "lowercase")]
+pub enum AlertKind {
+    /// Fired by crossing a [`DataCap`] threshold.
+    Cap,
+    /// Fired by sustaining an [`AlertRule`] throughput threshold.
+    Rate,
+}
+
+/// Persisted alert history entry and payload for `"fluxus://alert"` events.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(rename_all = "camelCase")]
+pub struct AlertRecord {
+    /// Unique alert record ID.
+    pub id: String,
+    /// Alert category (`cap` or `rate`).
+    pub kind: AlertKind,
+    /// Short alert title.
+    pub title: String,
+    /// Descriptive alert message.
+    pub message: String,
+    /// Unix epoch timestamp in milliseconds when the alert fired.
+    #[ts(type = "number")]
+    pub fired_at_ms: i64,
 }
 
 /// Describes a single settings field that was clamped or normalized during validation.
@@ -406,6 +664,12 @@ pub struct DbTableCounts {
     /// Row count in `app_usage_iface_hourly`.
     #[ts(type = "number")]
     pub app_usage_iface_hourly: u64,
+    /// Row count in `cap_events`.
+    #[ts(type = "number")]
+    pub cap_events: u64,
+    /// Row count in `alerts`.
+    #[ts(type = "number")]
+    pub alerts: u64,
     /// Row count in `meta`.
     #[ts(type = "number")]
     pub meta: u64,
@@ -626,5 +890,7 @@ mod tests {
         AppUsage::export_all(&cfg).expect("export AppUsage bindings");
         AppHourlyUsageRow::export_all(&cfg).expect("export AppHourlyUsageRow bindings");
         ExportScope::export_all(&cfg).expect("export ExportScope bindings");
+        CapStatus::export_all(&cfg).expect("export CapStatus bindings");
+        AlertRecord::export_all(&cfg).expect("export AlertRecord bindings");
     }
 }

@@ -26,6 +26,10 @@ export const DEFAULT_SETTINGS: Settings = {
   autostart: false,
   notificationsEnabled: true,
   dismissedBanners: [],
+  billingCycleDay: 1,
+  weekStart: "monday",
+  dataCaps: [],
+  alertRules: [],
 };
 
 export interface SettingsState {
@@ -70,6 +74,12 @@ function mergePatch(current: Settings, patch: SettingsPatch): Settings {
     ...(patch.dismissedBanners !== undefined
       ? { dismissedBanners: patch.dismissedBanners }
       : {}),
+    ...(patch.billingCycleDay !== undefined
+      ? { billingCycleDay: patch.billingCycleDay }
+      : {}),
+    ...(patch.weekStart !== undefined ? { weekStart: patch.weekStart } : {}),
+    ...(patch.dataCaps !== undefined ? { dataCaps: patch.dataCaps } : {}),
+    ...(patch.alertRules !== undefined ? { alertRules: patch.alertRules } : {}),
   };
 }
 

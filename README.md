@@ -84,13 +84,15 @@ Fluxus is strictly local and never performs network requests or telemetry. All s
   - `usage_hourly(bucket_start, interface, rx_bytes, tx_bytes)` — UTC hour-aligned interface byte totals
   - `apps(app_id, display_name, exe_path, first_seen, last_seen)` — resolved executable/script identifier and display name
   - `app_usage_iface_hourly(bucket_start, app_id, interface, rx_bytes, tx_bytes)` — UTC hour-aligned per-app, per-interface byte totals (`'*'` denotes legacy pre-v3.2 rows)
-  - `meta(key, value)` — schema version (`3`)
-- **Persisted in `settings.json`:** `version`, `sampleIntervalMs`, `theme`, `excludeLoopback`, `retentionDays`, `timezone`, `closeToTray`, `startMinimized`, `autostart`, `notificationsEnabled`, and `dismissedBanners`.
+  - `cap_events(cap_id, period_start, threshold, fired_at)` — deduplicated threshold crossings per cap period
+  - `alerts(id, kind, title, message, fired_at)` — up to 200 recent cap and rate alert records
+  - `meta(key, value)` — schema version (`4`)
+- **Persisted in `settings.json`:** `version`, `sampleIntervalMs`, `theme`, `excludeLoopback`, `retentionDays`, `timezone`, `closeToTray`, `startMinimized`, `autostart`, `notificationsEnabled`, `dismissedBanners`, `billingCycleDay`, `weekStart`, `dataCaps`, and `alertRules`.
 - **Never stored or emitted:** packet payloads, URLs, DNS names, hostnames, remote IP addresses, port tuples, or socket/connection history (only an in-memory live `connectionCount` and active OS PIDs are emitted for the live UI).
 
 ## Data Storage & Settings
 
-- **Usage database (`fluxus.db`):** lives in Tauri's Linux `app_data_dir` (default `~/.local/share/com.fluxus.app/`, or `$XDG_DATA_HOME/com.fluxus.app/`) — SQLite WAL mode with schema v3 (`usage_hourly`, `apps`, `app_usage_iface_hourly`, `meta`), online backup, validated staged restore, retention pruning, and `VACUUM` tools in the **Settings → Data** section.
+- **Usage database (`fluxus.db`):** lives in Tauri's Linux `app_data_dir` (default `~/.local/share/com.fluxus.app/`, or `$XDG_DATA_HOME/com.fluxus.app/`) — SQLite WAL mode with schema v4 (`usage_hourly`, `apps`, `app_usage_iface_hourly`, `cap_events`, `alerts`, `meta`), online backup, validated staged restore, retention pruning, and `VACUUM` tools in the **Settings → Data** section.
 - **Preferences (`settings.json`):** lives in Tauri's Linux `app_config_dir` (default `~/.config/com.fluxus.app/`, or `$XDG_CONFIG_HOME/com.fluxus.app/`), written atomically with per-field validation/defaults and automatic one-time migration from earlier `app_data_dir/settings.json` installs. Corrupt files are quarantined to `settings.json.bad` and replaced with defaults via a non-fatal warning.
 
 If the database fails to open (for example, corrupt file or read-only disk), Fluxus falls back to live-only mode and surfaces a non-fatal warning toast instead of failing to start. If `NETLINK_SOCK_DIAG` is unsupported by the kernel, Fluxus surfaces one warning and keeps interface-level Live & History monitoring working.
@@ -101,6 +103,7 @@ If the database fails to open (for example, corrupt file or read-only disk), Flu
 - **Unprivileged `/proc` visibility:** Without root privileges, Fluxus cannot read `/proc/<pid>/fd` for processes owned by other users (such as system daemons); those sockets are grouped by UID (`root (system)`, `system services`, or username).
 - **Short-lived sockets:** Connections that open and close completely between 1-second polls disappear before the next dump and cannot be attributed to an app.
 - **Approximate per-interface app attribution:** Per-app interface filtering matches each socket's local IP address (`getifaddrs`) to an interface. VPN/tunnel sockets match the tunnel interface (not the physical NIC), and policy-routed or ambiguous/unmatched local addresses (recorded as `"unknown"`) may diverge from physical egress routing; see [docs/per-app-design.md](docs/per-app-design.md) for details.
+- **Data cap boundary tolerance in half/quarter-hour timezones:** Hourly usage buckets are UTC hour-aligned (`bucket_start`) while cap periods use local midnight (`chrono` / `chrono-tz`). In timezones with `:30` or `:45` offsets, a period boundary falls mid-hour, giving an edge tolerance of at most 1 hour of usage.
 - **Sandboxed/Snap icon paths:** Icon lookup enforces canonical containment inside freedesktop icon-theme and pixmap directories; `.desktop` files pointing to icons outside those roots (e.g., `/snap/.../*.png`) safely fall back to the generic UI icon.
 
 ## Project Structure
@@ -126,7 +129,8 @@ fluxus/
 │   │   ├── app_identity.rs   # .desktop index, friendly names & secure icon lookup
 │   │   ├── per_app.rs        # Pure zero-I/O socket-cookie delta & rate engine
 │   │   ├── sampler.rs        # Dual Tokio sampler loops & warning emitter
-│   │   ├── storage.rs        # SQLite v3 WAL persistence & batched writer thread
+│   │   ├── caps.rs           # Data cap period math, threshold & rate alerts
+│   │   ├── storage.rs        # SQLite v4 WAL persistence & batched writer thread
 │   │   ├── settings.rs       # settings.json persistence
 │   │   └── commands.rs       # Tauri IPC commands
 │   ├── tests/                # Sampler & per-app integration + scaling benchmarks

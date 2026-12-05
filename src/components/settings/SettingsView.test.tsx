@@ -38,11 +38,13 @@ const SAMPLE_DB_INFO = {
     usageHourly: 42,
     apps: 7,
     appUsageIfaceHourly: 19,
+    capEvents: 2,
+    alerts: 3,
     meta: 1,
   },
   oldestBucketMs: 1_768_500_000_000,
   newestBucketMs: 1_768_590_000_000,
-  schemaVersion: 3,
+  schemaVersion: 4,
 };
 
 const SAMPLE_DIAGNOSTICS = {

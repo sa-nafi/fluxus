@@ -258,23 +258,21 @@ describe("AppsView", () => {
 
   it("initializes interface scope from Live tab, switches scope independently, and shows accuracy note", async () => {
     useNetworkStore.getState().selectInterface("eth0");
-    useAppsStore
-      .getState()
-      .pushTick(
-        makeTick(
-          1_000,
-          [
-            makeApp({
-              appId: "/usr/bin/curl",
-              name: "Curl",
-              rxBytesPerSec: 500,
-            }),
-          ],
-          { rxBytesPerSec: 0, txBytesPerSec: 0 },
-          "eth0",
-        ),
+    useAppsStore.getState().pushTick(
+      makeTick(
         1_000,
-      );
+        [
+          makeApp({
+            appId: "/usr/bin/curl",
+            name: "Curl",
+            rxBytesPerSec: 500,
+          }),
+        ],
+        { rxBytesPerSec: 0, txBytesPerSec: 0 },
+        "eth0",
+      ),
+      1_000,
+    );
 
     render(<AppsView isActive />);
 

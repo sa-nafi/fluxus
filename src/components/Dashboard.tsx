@@ -1,5 +1,6 @@
 import { WifiOff } from "lucide-react";
 import { BandwidthChart } from "@/components/BandwidthChart";
+import { DataCapsCard } from "@/components/DataCapsCard";
 import { SpeedCards } from "@/components/SpeedCards";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -77,6 +78,7 @@ export function Dashboard() {
   return (
     <div className="space-y-4">
       <SpeedCards />
+      <DataCapsCard />
       <BandwidthChart />
     </div>
   );

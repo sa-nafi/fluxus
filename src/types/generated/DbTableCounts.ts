@@ -17,6 +17,14 @@ apps: number,
  */
 appUsageIfaceHourly: number, 
 /**
+ * Row count in `cap_events`.
+ */
+capEvents: number, 
+/**
+ * Row count in `alerts`.
+ */
+alerts: number, 
+/**
  * Row count in `meta`.
  */
 meta: number, };
