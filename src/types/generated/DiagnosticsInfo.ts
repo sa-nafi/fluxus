@@ -46,6 +46,10 @@ settingsPath: string,
  */
 samplerRunning: boolean, 
 /**
+ * Whether the Linux StatusNotifier/AppIndicator tray host is available.
+ */
+trayAvailable: boolean, 
+/**
  * Seconds elapsed since Fluxus started.
  */
 uptimeSecs: number, };

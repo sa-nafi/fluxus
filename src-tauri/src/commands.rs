@@ -3,18 +3,20 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use tauri::{AppHandle, Emitter, State};
+use tauri_plugin_autostart::ManagerExt as AutostartExt;
 
 use crate::app_identity::{AppIconResolver, DesktopIndexStore};
 use crate::caps::{AlertManager, MAX_ALERT_HISTORY};
 use crate::interfaces;
 use crate::models::{
     AlertRecord, AppUsage, AppsTick, CapStatus, DayUsage, DbInfo, DiagnosticsInfo, ExportFormat,
-    ExportScope, InterfaceUsage, MonthUsage, NetworkTick, RestoreResult, Settings, SettingsPatch,
-    TotalUsage, UpdateSettingsResult, VacuumResult, WarningEvent,
+    ExportScope, FieldAdjustment, InterfaceUsage, MonthUsage, NetworkTick, RestoreResult, Settings,
+    SettingsPatch, TotalUsage, UpdateSettingsResult, VacuumResult, WarningEvent,
 };
 use crate::sampler::{SETTINGS_CHANGED_EVENT, SamplerHandle, WarningState};
 use crate::settings::SettingsStore;
 use crate::storage::{self, UsageStorage};
+use crate::tray::TrayController;
 
 /// Managed wrapper around optional SQLite storage so the Live view keeps working if DB init fails.
 #[derive(Debug, Clone)]
@@ -69,12 +71,13 @@ pub async fn set_exclude_loopback(
     sampler: State<'_, SamplerHandle>,
     store: State<'_, Arc<SettingsStore>>,
     alerts: State<'_, Arc<AlertManager>>,
+    tray: State<'_, TrayController>,
 ) -> Result<(), String> {
     let patch = SettingsPatch {
         exclude_loopback: Some(exclude),
         ..SettingsPatch::default()
     };
-    update_settings(patch, app, sampler, store, alerts).await?;
+    update_settings(patch, app, sampler, store, alerts, tray).await?;
     Ok(())
 }
 
@@ -127,12 +130,13 @@ pub async fn set_sample_interval(
     sampler: State<'_, SamplerHandle>,
     store: State<'_, Arc<SettingsStore>>,
     alerts: State<'_, Arc<AlertManager>>,
+    tray: State<'_, TrayController>,
 ) -> Result<(), String> {
     let patch = SettingsPatch {
         sample_interval_ms: Some(ms),
         ..SettingsPatch::default()
     };
-    update_settings(patch, app, sampler, store, alerts).await?;
+    update_settings(patch, app, sampler, store, alerts, tray).await?;
     Ok(())
 }
 
@@ -142,28 +146,61 @@ pub fn get_warnings(state: State<'_, Arc<WarningState>>) -> Vec<WarningEvent> {
     state.list()
 }
 
-/// Returns persisted application settings.
+/// Returns persisted application settings with live autostart state.
 #[tauri::command]
-pub fn get_settings(state: State<'_, Arc<SettingsStore>>) -> Result<Settings, String> {
-    state.get().map_err(|err| err.to_string())
+pub fn get_settings(
+    app: AppHandle,
+    state: State<'_, Arc<SettingsStore>>,
+) -> Result<Settings, String> {
+    let mut settings = state.get().map_err(|err| err.to_string())?;
+    if let Ok(enabled) = app.autolaunch().is_enabled() {
+        settings.autostart = enabled;
+    }
+    Ok(settings)
 }
 
 /// Applies a partial settings patch, validates/clamps fields, persists atomically,
-/// applies live settings (`sampleIntervalMs`, `excludeLoopback`, `retentionDays`),
+/// applies live settings (`sampleIntervalMs`, `excludeLoopback`, `retentionDays`, `autostart`),
 /// and emits `"settings://changed"`.
 #[tauri::command]
 pub async fn update_settings(
-    patch: SettingsPatch,
+    mut patch: SettingsPatch,
     app: AppHandle,
     sampler: State<'_, SamplerHandle>,
     store: State<'_, Arc<SettingsStore>>,
     alerts: State<'_, Arc<AlertManager>>,
+    tray: State<'_, TrayController>,
 ) -> Result<UpdateSettingsResult, String> {
+    let mut extra_adjusted = Vec::new();
+    if !tray.is_available() && patch.close_to_tray == Some(true) {
+        patch.close_to_tray = Some(false);
+        extra_adjusted.push(FieldAdjustment {
+            field: "closeToTray".to_string(),
+            reason: "System tray is unavailable on this desktop".to_string(),
+        });
+    }
+
+    if let Some(enable_autostart) = patch.autostart {
+        let mgr = app.autolaunch();
+        let op = if enable_autostart {
+            mgr.enable()
+        } else {
+            mgr.disable()
+        };
+        if let Err(err) = op {
+            return Err(format!("Failed to update launch-at-login entry: {err}"));
+        }
+    }
+
     let store = Arc::clone(&*store);
-    let result = tokio::task::spawn_blocking(move || store.update_patch(patch))
+    let mut result = tokio::task::spawn_blocking(move || store.update_patch(patch))
         .await
         .map_err(|err| format!("settings update task failed: {err}"))?
         .map_err(|err| err.to_string())?;
+
+    if !extra_adjusted.is_empty() {
+        result.adjusted.extend(extra_adjusted);
+    }
 
     apply_live_settings(&sampler, &result.settings)?;
     emit_settings_changed(&app, &result.settings);
@@ -186,6 +223,10 @@ pub async fn reset_settings(
     store: State<'_, Arc<SettingsStore>>,
     alerts: State<'_, Arc<AlertManager>>,
 ) -> Result<Settings, String> {
+    if let Err(err) = app.autolaunch().disable() {
+        tracing::warn!(error = %err, "failed to disable autostart during settings reset");
+    }
+
     let store = Arc::clone(&*store);
     let defaults = tokio::task::spawn_blocking(move || store.reset())
         .await
@@ -570,6 +611,7 @@ pub async fn get_diagnostics(
     sampler: State<'_, SamplerHandle>,
     store: State<'_, Arc<SettingsStore>>,
     db_path: State<'_, DbPathState>,
+    tray: State<'_, TrayController>,
 ) -> Result<DiagnosticsInfo, String> {
     let app_version = app.package_info().version.to_string();
     let tauri_version = tauri::VERSION.to_string();
@@ -577,6 +619,7 @@ pub async fn get_diagnostics(
     let sock_diag_available = sampler.sock_diag_available();
     let per_app_status = sampler.per_app_status();
     let sampler_running = sampler.is_running();
+    let tray_available = tray.is_available();
     let uptime_secs = sampler.uptime_secs();
     let db_path_buf = db_path.0.clone();
     let settings_path_buf = store.path().to_path_buf();
@@ -603,6 +646,7 @@ pub async fn get_diagnostics(
         db_path: db_path_str,
         settings_path: settings_path_str,
         sampler_running,
+        tray_available,
         uptime_secs,
     })
 }

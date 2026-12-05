@@ -69,6 +69,10 @@ export function AboutSection({
           label: "Sampler status",
           value: diagnostics.samplerRunning ? "Running" : "Stopped",
         },
+        {
+          label: "System tray",
+          value: diagnostics.trayAvailable ? "Available" : "Unavailable",
+        },
         { label: "Uptime", value: formatUptime(diagnostics.uptimeSecs) },
         { label: "Database path", value: diagnostics.dbPath },
         { label: "Settings path", value: diagnostics.settingsPath },

@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock as StdRwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::{Notify, RwLock, watch};
 use tokio::time::MissedTickBehavior;
 
@@ -80,6 +80,11 @@ pub fn emit_warning(app: &AppHandle, state: &WarningState, code: &str, message: 
     }
 }
 
+/// Returns `true` when live ticks should be emitted to the frontend WebView.
+pub fn should_emit_to_frontend(window_visible: bool) -> bool {
+    window_visible
+}
+
 /// Handle to the background network sampler task, stored in Tauri managed state.
 #[derive(Debug)]
 pub struct SamplerHandle {
@@ -88,6 +93,7 @@ pub struct SamplerHandle {
     latest_tick: Arc<RwLock<Option<NetworkTick>>>,
     latest_apps_tick: Arc<RwLock<Option<AppsTick>>>,
     exclude_loopback: Arc<AtomicBool>,
+    window_visible: Arc<AtomicBool>,
     apps_scope: Arc<StdRwLock<Option<String>>>,
     scope_notify: Arc<Notify>,
     storage_writer: Option<Arc<StorageWriter>>,
@@ -123,6 +129,16 @@ impl SamplerHandle {
     /// Controls whether loopback-only TCP sockets are excluded from per-app tracking.
     pub fn set_exclude_loopback(&self, exclude: bool) {
         self.exclude_loopback.store(exclude, Ordering::Relaxed);
+    }
+
+    /// Updates whether the main window is currently visible to gate frontend event emissions.
+    pub fn set_window_visible(&self, visible: bool) {
+        self.window_visible.store(visible, Ordering::Release);
+    }
+
+    /// Returns `true` when the main window is marked visible.
+    pub fn is_window_visible(&self) -> bool {
+        self.window_visible.load(Ordering::Acquire)
     }
 
     /// Sets the active per-app interface scope (`None` for all interfaces) and triggers immediate re-projection.
@@ -220,10 +236,12 @@ pub fn clamp_interval_ms(ms: u64) -> u64 {
 }
 
 /// Spawns the background network sampling task on Tauri's async runtime.
+#[allow(clippy::too_many_arguments)]
 pub fn spawn(
     app: AppHandle,
     initial_interval_ms: u64,
     initial_exclude_loopback: bool,
+    initial_window_visible: bool,
     storage_writer: Option<Arc<StorageWriter>>,
     warnings: Arc<WarningState>,
     desktop_index: Arc<DesktopIndexStore>,
@@ -234,6 +252,7 @@ pub fn spawn(
     let latest_tick = Arc::new(RwLock::new(None));
     let latest_apps_tick = Arc::new(RwLock::new(None));
     let exclude_loopback = Arc::new(AtomicBool::new(initial_exclude_loopback));
+    let window_visible = Arc::new(AtomicBool::new(initial_window_visible));
     let apps_scope = Arc::new(StdRwLock::new(None));
     let scope_notify = Arc::new(Notify::new());
     let sampler_running = Arc::new(AtomicBool::new(true));
@@ -244,6 +263,7 @@ pub fn spawn(
     let loop_writer = storage_writer.clone();
     let loop_running = Arc::clone(&sampler_running);
     let emit_app = app.clone();
+    let net_visible = Arc::clone(&window_visible);
     let net_alerts = alert_manager.clone();
     let warn_app = app.clone();
     let warn_state = Arc::clone(&warnings);
@@ -255,13 +275,19 @@ pub fn spawn(
         loop_running,
         interfaces::read_interfaces,
         move |tick| {
-            let res = emit_app
-                .emit(NETWORK_TICK_EVENT, tick)
-                .map_err(|err| err.to_string());
             if let Some(alerts) = &net_alerts {
                 alerts.evaluate_network_tick(tick);
             }
-            res
+            if let Some(tray) = emit_app.try_state::<crate::tray::TrayController>() {
+                tray.update_from_tick(&emit_app, tick);
+            }
+            if should_emit_to_frontend(net_visible.load(Ordering::Acquire)) {
+                emit_app
+                    .emit(NETWORK_TICK_EVENT, tick)
+                    .map_err(|err| err.to_string())
+            } else {
+                Ok(())
+            }
         },
         move |code, message| {
             emit_warning(&warn_app, &warn_state, code, message);
@@ -282,18 +308,22 @@ pub fn spawn(
         desktop_index,
     };
     let apps_emit_app = app.clone();
+    let apps_visible = Arc::clone(&window_visible);
     let apps_alerts = alert_manager;
     let apps_warn_app = app;
     tauri::async_runtime::spawn(run_apps_loop(
         apps_ctx,
         move |tick| {
-            let res = apps_emit_app
-                .emit(NETWORK_APPS_EVENT, tick)
-                .map_err(|err| err.to_string());
             if let Some(alerts) = &apps_alerts {
                 alerts.evaluate_apps_tick(tick);
             }
-            res
+            if should_emit_to_frontend(apps_visible.load(Ordering::Acquire)) {
+                apps_emit_app
+                    .emit(NETWORK_APPS_EVENT, tick)
+                    .map_err(|err| err.to_string())
+            } else {
+                Ok(())
+            }
         },
         move |code, message| {
             emit_warning(&apps_warn_app, &warnings, code, message);
@@ -306,6 +336,7 @@ pub fn spawn(
         latest_tick,
         latest_apps_tick,
         exclude_loopback,
+        window_visible,
         apps_scope,
         scope_notify,
         storage_writer,
@@ -336,6 +367,7 @@ where
     let latest_tick = Arc::new(RwLock::new(None));
     let latest_apps_tick = Arc::new(RwLock::new(None));
     let exclude_loopback = Arc::new(AtomicBool::new(true));
+    let window_visible = Arc::new(AtomicBool::new(true));
     let apps_scope = Arc::new(StdRwLock::new(None));
     let scope_notify = Arc::new(Notify::new());
     let sampler_running = Arc::new(AtomicBool::new(true));
@@ -360,6 +392,7 @@ where
             latest_tick,
             latest_apps_tick,
             exclude_loopback,
+            window_visible,
             apps_scope,
             scope_notify,
             storage_writer,
@@ -833,5 +866,11 @@ mod tests {
             .await
             .expect("sampler loop should stop promptly")
             .expect("sampler task should not panic");
+    }
+
+    #[test]
+    fn visibility_gating_only_emits_when_window_is_visible() {
+        assert!(should_emit_to_frontend(true));
+        assert!(!should_emit_to_frontend(false));
     }
 }

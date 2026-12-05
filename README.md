@@ -130,6 +130,7 @@ fluxus/
 │   │   ├── per_app.rs        # Pure zero-I/O socket-cookie delta & rate engine
 │   │   ├── sampler.rs        # Dual Tokio sampler loops & warning emitter
 │   │   ├── caps.rs           # Data cap period math, threshold & rate alerts
+│   │   ├── tray.rs           # System tray icon, throttled menu, visibility gating
 │   │   ├── storage.rs        # SQLite v4 WAL persistence & batched writer thread
 │   │   ├── settings.rs       # settings.json persistence
 │   │   └── commands.rs       # Tauri IPC commands
@@ -198,7 +199,7 @@ npm run tauri build
 
 - [x] **Phase 1:** project scaffold, interface totals, live graph, SQLite usage history, CSV/JSON export, settings & hardening
 - [x] **Phase 2:** per-app bandwidth (`sock_diag` + `/proc`), live Apps view, `.desktop` names & icons, SQLite v2 app history, hardening & docs
-- [ ] **Phase 3:** interface-scoped per-app stats, tray integration, packaging, polish
+- [x] **Phase 3 (3.1–3.4):** versioned settings & data management, interface-aware per-app stats, data caps & rate alerts, system tray, background mode, single instance & autostart
 - [ ] **Stretch:** optional UDP capture helper, optional privileged helper for other users' processes, eBPF collector
 
 ## Contributing

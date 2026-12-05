@@ -116,7 +116,7 @@ export function SettingsView({ isActive }: SettingsViewProps) {
         </Button>
       </div>
 
-      <GeneralSettingsSection />
+      <GeneralSettingsSection trayAvailable={diagnostics?.trayAvailable} />
       <AlertsSection />
       <DataManagementSection
         dbInfo={dbInfo}

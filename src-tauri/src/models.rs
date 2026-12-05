@@ -765,6 +765,8 @@ pub struct DiagnosticsInfo {
     pub settings_path: String,
     /// Whether the background network sampler is currently running.
     pub sampler_running: bool,
+    /// Whether the Linux StatusNotifier/AppIndicator tray host is available.
+    pub tray_available: bool,
     /// Seconds elapsed since Fluxus started.
     #[ts(type = "number")]
     pub uptime_secs: u64,

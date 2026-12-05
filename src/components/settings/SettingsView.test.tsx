@@ -58,6 +58,7 @@ const SAMPLE_DIAGNOSTICS = {
   dbPath: "~/.local/share/com.fluxus.app/fluxus.db",
   settingsPath: "~/.config/com.fluxus.app/settings.json",
   samplerRunning: true,
+  trayAvailable: true,
   uptimeSecs: 125,
 };
 
@@ -163,5 +164,39 @@ describe("SettingsView", () => {
     await waitFor(() => {
       expect(mockResetUsageData).toHaveBeenCalledWith("RESET");
     });
+  });
+
+  it("disables tray toggles and shows notice when tray is unavailable", async () => {
+    mockGetDiagnostics.mockResolvedValue({
+      ...SAMPLE_DIAGNOSTICS,
+      trayAvailable: false,
+    });
+
+    render(<SettingsView isActive />);
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(/Tray not available on this desktop/i),
+      ).toBeInTheDocument();
+    });
+
+    const closeGroup = screen.getByRole("group", { name: "Close to tray" });
+    for (const btn of closeGroup.querySelectorAll("button")) {
+      expect(btn).toBeDisabled();
+    }
+
+    const startMinGroup = screen.getByRole("group", {
+      name: "Start minimized",
+    });
+    for (const btn of startMinGroup.querySelectorAll("button")) {
+      expect(btn).toBeDisabled();
+    }
+
+    const autostartGroup = screen.getByRole("group", {
+      name: "Launch at login",
+    });
+    for (const btn of autostartGroup.querySelectorAll("button")) {
+      expect(btn).not.toBeDisabled();
+    }
   });
 });

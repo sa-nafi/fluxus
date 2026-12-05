@@ -25,8 +25,15 @@ const THEME_OPTIONS: { label: string; value: ThemePreference }[] = [
   { label: "Dark", value: "dark" },
 ];
 
-/** General preferences section (theme, sampling interval, and loopback exclusion). */
-export function GeneralSettingsSection() {
+interface GeneralSettingsSectionProps {
+  /** Whether a Linux StatusNotifier/AppIndicator tray host is available (`undefined` while loading). */
+  trayAvailable?: boolean;
+}
+
+/** General preferences section (theme, sampling interval, loopback exclusion, tray, and autostart). */
+export function GeneralSettingsSection({
+  trayAvailable,
+}: GeneralSettingsSectionProps = {}) {
   const {
     settings,
     updating,
@@ -170,6 +177,142 @@ export function GeneralSettingsSection() {
             >
               Off
             </Button>
+          </div>
+        </div>
+
+        <Separator />
+
+        <div className="space-y-4">
+          <div>
+            <p className="text-sm font-medium">Desktop &amp; Background</p>
+            <p className="text-xs text-muted-foreground">
+              Control system tray behavior, startup visibility, and login
+              autostart.
+            </p>
+          </div>
+
+          {trayAvailable === false && (
+            <div
+              role="status"
+              className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-foreground"
+            >
+              <span className="font-medium">
+                Tray not available on this desktop.
+              </span>{" "}
+              <span className="text-muted-foreground">
+                Close to tray and Start minimized require a StatusNotifier /
+                AppIndicator host (see{" "}
+                <code className="font-mono">docs/tray-and-gnome.md</code>).
+              </span>
+            </div>
+          )}
+
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div className="space-y-1">
+              <p className="text-sm font-medium">Close to tray</p>
+              <p className="text-xs text-muted-foreground">
+                Hide Fluxus to the system tray instead of quitting when closing
+                the window.
+              </p>
+            </div>
+            <div
+              role="group"
+              aria-label="Close to tray"
+              className="inline-flex gap-1.5"
+            >
+              <Button
+                type="button"
+                size="sm"
+                disabled={updating || trayAvailable === false}
+                variant={settings.closeToTray ? "default" : "outline"}
+                aria-pressed={settings.closeToTray}
+                onClick={() => handlePatch({ closeToTray: true })}
+              >
+                On
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                disabled={updating || trayAvailable === false}
+                variant={!settings.closeToTray ? "default" : "outline"}
+                aria-pressed={!settings.closeToTray}
+                onClick={() => handlePatch({ closeToTray: false })}
+              >
+                Off
+              </Button>
+            </div>
+          </div>
+
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div className="space-y-1">
+              <p className="text-sm font-medium">Start minimized</p>
+              <p className="text-xs text-muted-foreground">
+                Launch hidden in the system tray (also triggered by{" "}
+                <code className="font-mono">--minimized</code>).
+              </p>
+            </div>
+            <div
+              role="group"
+              aria-label="Start minimized"
+              className="inline-flex gap-1.5"
+            >
+              <Button
+                type="button"
+                size="sm"
+                disabled={updating || trayAvailable === false}
+                variant={settings.startMinimized ? "default" : "outline"}
+                aria-pressed={settings.startMinimized}
+                onClick={() => handlePatch({ startMinimized: true })}
+              >
+                On
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                disabled={updating || trayAvailable === false}
+                variant={!settings.startMinimized ? "default" : "outline"}
+                aria-pressed={!settings.startMinimized}
+                onClick={() => handlePatch({ startMinimized: false })}
+              >
+                Off
+              </Button>
+            </div>
+          </div>
+
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div className="space-y-1">
+              <p className="text-sm font-medium">Launch at login</p>
+              <p className="text-xs text-muted-foreground">
+                Create a desktop autostart entry in{" "}
+                <code className="font-mono">~/.config/autostart</code>.
+              </p>
+            </div>
+            <div
+              role="group"
+              aria-label="Launch at login"
+              className="inline-flex gap-1.5"
+            >
+              <Button
+                type="button"
+                size="sm"
+                disabled={updating}
+                variant={settings.autostart ? "default" : "outline"}
+                aria-pressed={settings.autostart}
+                onClick={() => handlePatch({ autostart: true })}
+              >
+                On
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                disabled={updating}
+                variant={!settings.autostart ? "default" : "outline"}
+                aria-pressed={!settings.autostart}
+                onClick={() => handlePatch({ autostart: false })}
+              >
+                Off
+              </Button>
+            </div>
           </div>
         </div>
 
