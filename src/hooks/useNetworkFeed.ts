@@ -1,24 +1,24 @@
 import { useEffect } from "react";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 import {
-  getSettings,
   getSnapshot,
   getWarnings,
   onNetworkTick,
   onWarning,
 } from "@/lib/tauri";
-import { applyThemePreference } from "@/lib/theme";
 import { useNetworkStore } from "@/store/networkStore";
+import { useSettingsStore } from "@/store/settingsStore";
 
 /**
  * Hydrates initial snapshot, settings, and startup warnings, and subscribes to
- * live `network://tick` and `fluxus://warning` events (StrictMode-safe).
+ * live `network://tick`, `settings://changed`, and `fluxus://warning` events (StrictMode-safe).
  */
 export function useNetworkFeed(): void {
   useEffect(() => {
     let cancelled = false;
     let unlistenTick: UnlistenFn | undefined;
     let unlistenWarning: UnlistenFn | undefined;
+    let unlistenSettings: UnlistenFn | undefined;
 
     void getSnapshot()
       .then((tick) => {
@@ -30,13 +30,9 @@ export function useNetworkFeed(): void {
         console.error("Failed to fetch initial network snapshot:", err);
       });
 
-    void getSettings()
-      .then((settings) => {
-        if (!cancelled) {
-          useNetworkStore.getState().setSettings(settings);
-          applyThemePreference(settings.theme);
-        }
-      })
+    void useSettingsStore
+      .getState()
+      .hydrate()
       .catch((err: unknown) => {
         console.error("Failed to load application settings:", err);
       });
@@ -85,6 +81,20 @@ export function useNetworkFeed(): void {
         console.error("Failed to subscribe to backend warnings:", err);
       });
 
+    void useSettingsStore
+      .getState()
+      .subscribe()
+      .then((fn) => {
+        if (cancelled) {
+          fn();
+        } else {
+          unlistenSettings = fn;
+        }
+      })
+      .catch((err: unknown) => {
+        console.error("Failed to subscribe to settings changes:", err);
+      });
+
     const staleTimer = window.setInterval(() => {
       useNetworkStore.getState().markStaleIfNeeded();
     }, 1_000);
@@ -94,6 +104,7 @@ export function useNetworkFeed(): void {
       window.clearInterval(staleTimer);
       unlistenTick?.();
       unlistenWarning?.();
+      unlistenSettings?.();
     };
   }, []);
 }

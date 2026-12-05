@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import type { AppSettings } from "@/types/generated/AppSettings";
+import { useSettingsStore } from "@/store/settingsStore";
 import type { InterfaceSample } from "@/types/generated/InterfaceSample";
 import type { NetworkTick } from "@/types/generated/NetworkTick";
 import type { WarningEvent } from "@/types/generated/WarningEvent";
@@ -48,12 +48,10 @@ export interface NetworkState {
   previousTotals: Record<string, CounterCheckpoint>;
   status: ConnectionStatus;
   lastTickAtMs: number | null;
-  settings: AppSettings;
   warnings: WarningEvent[];
   pushTick: (tick: NetworkTick, receivedAtMs?: number) => void;
   selectInterface: (name: string) => void;
   markStaleIfNeeded: (nowMs?: number) => void;
-  setSettings: (settings: AppSettings) => void;
   addWarning: (warning: WarningEvent) => void;
   dismissWarning: (index: number) => void;
   reset: () => void;
@@ -65,11 +63,6 @@ const ZERO_STATS: CurrentStats = {
   txBytesPerSec: 0,
   sessionRx: 0,
   sessionTx: 0,
-};
-const DEFAULT_SETTINGS: AppSettings = {
-  sampleIntervalMs: 1_000,
-  theme: "system",
-  appsBannerDismissed: false,
 };
 
 function appendSample(
@@ -133,7 +126,6 @@ const INITIAL_STATE = {
   previousTotals: {} as Record<string, CounterCheckpoint>,
   status: "connecting" as ConnectionStatus,
   lastTickAtMs: null as number | null,
-  settings: DEFAULT_SETTINGS,
   warnings: [] as WarningEvent[],
 };
 
@@ -213,10 +205,9 @@ export const useNetworkStore = create<NetworkState>()((set) => ({
 
   markStaleIfNeeded: (nowMs = Date.now()) =>
     set((state) => {
-      const threshold = Math.max(
-        STALE_THRESHOLD_MS,
-        state.settings.sampleIntervalMs * 2,
-      );
+      const sampleIntervalMs =
+        useSettingsStore.getState().settings.sampleIntervalMs;
+      const threshold = Math.max(STALE_THRESHOLD_MS, sampleIntervalMs * 2);
       if (
         state.status !== "live" ||
         state.lastTickAtMs === null ||
@@ -226,8 +217,6 @@ export const useNetworkStore = create<NetworkState>()((set) => ({
       }
       return { status: "stale" };
     }),
-
-  setSettings: (settings) => set({ settings }),
 
   addWarning: (warning) =>
     set((state) => {

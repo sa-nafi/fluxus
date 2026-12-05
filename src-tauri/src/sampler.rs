@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock as StdRwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tauri::{AppHandle, Emitter};
@@ -8,7 +8,7 @@ use tokio::time::MissedTickBehavior;
 
 use crate::app_identity::DesktopIndexStore;
 use crate::interfaces::{self, RateCalculator, RawReading};
-use crate::models::{AppsTick, NetworkTick, WarningEvent};
+use crate::models::{AppsTick, NetworkTick, PerAppStatus, WarningEvent};
 use crate::per_app::{PerAppEngine, ProcAppResolver};
 use crate::sockdiag::{SockDiag, SockDiagError};
 use crate::storage::{self, StorageWriter};
@@ -19,6 +19,8 @@ pub const NETWORK_TICK_EVENT: &str = "network://tick";
 pub const NETWORK_APPS_EVENT: &str = "network://apps";
 /// Tauri event name emitted when a non-fatal backend warning occurs.
 pub const WARNING_EVENT: &str = "fluxus://warning";
+/// Tauri event name emitted whenever application settings change.
+pub const SETTINGS_CHANGED_EVENT: &str = "settings://changed";
 /// Default sampling interval in milliseconds.
 pub const DEFAULT_INTERVAL_MS: u64 = 1_000;
 /// Minimum allowed sampling interval in milliseconds.
@@ -83,6 +85,10 @@ pub struct SamplerHandle {
     latest_apps_tick: Arc<RwLock<Option<AppsTick>>>,
     exclude_loopback: Arc<AtomicBool>,
     storage_writer: Option<Arc<StorageWriter>>,
+    sampler_running: Arc<AtomicBool>,
+    sock_diag_available: Arc<AtomicBool>,
+    per_app_status: Arc<StdRwLock<PerAppStatus>>,
+    started_at: Instant,
 }
 
 impl SamplerHandle {
@@ -138,8 +144,32 @@ impl SamplerHandle {
         }
     }
 
+    /// Returns whether the background interface sampler loop is currently running.
+    pub fn is_running(&self) -> bool {
+        self.sampler_running.load(Ordering::Acquire)
+    }
+
+    /// Returns whether `NETLINK_SOCK_DIAG` per-app collection is currently available.
+    pub fn sock_diag_available(&self) -> bool {
+        self.sock_diag_available.load(Ordering::Acquire)
+    }
+
+    /// Returns the current per-app collector status.
+    pub fn per_app_status(&self) -> PerAppStatus {
+        self.per_app_status
+            .read()
+            .map(|guard| *guard)
+            .unwrap_or(PerAppStatus::Unavailable)
+    }
+
+    /// Returns seconds elapsed since the sampler was started.
+    pub fn uptime_secs(&self) -> u64 {
+        self.started_at.elapsed().as_secs()
+    }
+
     /// Signals the background sampler task to stop and flushes pending usage deltas.
     pub fn shutdown(&self) {
+        self.sampler_running.store(false, Ordering::Release);
         let _ = self.shutdown_tx.send(true);
         if let Some(writer) = &self.storage_writer {
             writer.shutdown();
@@ -162,6 +192,7 @@ pub fn clamp_interval_ms(ms: u64) -> u64 {
 pub fn spawn(
     app: AppHandle,
     initial_interval_ms: u64,
+    initial_exclude_loopback: bool,
     storage_writer: Option<Arc<StorageWriter>>,
     warnings: Arc<WarningState>,
     desktop_index: Arc<DesktopIndexStore>,
@@ -170,10 +201,14 @@ pub fn spawn(
     let (interval_tx, interval_rx) = watch::channel(clamp_interval_ms(initial_interval_ms));
     let latest_tick = Arc::new(RwLock::new(None));
     let latest_apps_tick = Arc::new(RwLock::new(None));
-    let exclude_loopback = Arc::new(AtomicBool::new(true));
+    let exclude_loopback = Arc::new(AtomicBool::new(initial_exclude_loopback));
+    let sampler_running = Arc::new(AtomicBool::new(true));
+    let sock_diag_available = Arc::new(AtomicBool::new(false));
+    let per_app_status = Arc::new(StdRwLock::new(PerAppStatus::Initializing));
 
     let loop_latest = Arc::clone(&latest_tick);
     let loop_writer = storage_writer.clone();
+    let loop_running = Arc::clone(&sampler_running);
     let emit_app = app.clone();
     let warn_app = app.clone();
     let warn_state = Arc::clone(&warnings);
@@ -182,6 +217,7 @@ pub fn spawn(
         interval_rx,
         loop_latest,
         loop_writer,
+        loop_running,
         interfaces::read_interfaces,
         move |tick| {
             emit_app
@@ -199,6 +235,8 @@ pub fn spawn(
         latest_tick: Arc::clone(&latest_tick),
         latest_apps_tick: Arc::clone(&latest_apps_tick),
         exclude_loopback: Arc::clone(&exclude_loopback),
+        sock_diag_available: Arc::clone(&sock_diag_available),
+        per_app_status: Arc::clone(&per_app_status),
         storage_writer: storage_writer.clone(),
         desktop_index,
     };
@@ -223,6 +261,10 @@ pub fn spawn(
         latest_apps_tick,
         exclude_loopback,
         storage_writer,
+        sampler_running,
+        sock_diag_available,
+        per_app_status,
+        started_at: Instant::now(),
     }
 }
 
@@ -246,12 +288,16 @@ where
     let latest_tick = Arc::new(RwLock::new(None));
     let latest_apps_tick = Arc::new(RwLock::new(None));
     let exclude_loopback = Arc::new(AtomicBool::new(true));
+    let sampler_running = Arc::new(AtomicBool::new(true));
+    let sock_diag_available = Arc::new(AtomicBool::new(false));
+    let per_app_status = Arc::new(StdRwLock::new(PerAppStatus::Initializing));
 
     let join = tokio::spawn(run_loop(
         shutdown_rx,
         interval_rx,
         Arc::clone(&latest_tick),
         storage_writer.clone(),
+        Arc::clone(&sampler_running),
         read_fn,
         emit_fn,
         warn_fn,
@@ -265,16 +311,22 @@ where
             latest_apps_tick,
             exclude_loopback,
             storage_writer,
+            sampler_running,
+            sock_diag_available,
+            per_app_status,
+            started_at: Instant::now(),
         },
         join,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_loop<R, E, W>(
     mut shutdown_rx: watch::Receiver<bool>,
     mut interval_rx: watch::Receiver<u64>,
     latest_tick: Arc<RwLock<Option<NetworkTick>>>,
     storage_writer: Option<Arc<StorageWriter>>,
+    sampler_running: Arc<AtomicBool>,
     read_fn: R,
     mut emit_fn: E,
     mut warn_fn: W,
@@ -347,6 +399,7 @@ async fn run_loop<R, E, W>(
         }
     }
 
+    sampler_running.store(false, Ordering::Release);
     tracing::info!("network sampler stopped");
 }
 
@@ -356,6 +409,8 @@ struct AppsLoopContext {
     latest_tick: Arc<RwLock<Option<NetworkTick>>>,
     latest_apps_tick: Arc<RwLock<Option<AppsTick>>>,
     exclude_loopback: Arc<AtomicBool>,
+    sock_diag_available: Arc<AtomicBool>,
+    per_app_status: Arc<StdRwLock<PerAppStatus>>,
     storage_writer: Option<Arc<StorageWriter>>,
     desktop_index: Arc<DesktopIndexStore>,
 }
@@ -364,6 +419,18 @@ struct PerAppCollector {
     sock_diag: SockDiag,
     resolver: ProcAppResolver,
     engine: PerAppEngine,
+}
+
+fn set_per_app_state(
+    sock_diag_available: &AtomicBool,
+    per_app_status: &StdRwLock<PerAppStatus>,
+    available: bool,
+    status: PerAppStatus,
+) {
+    sock_diag_available.store(available, Ordering::Release);
+    if let Ok(mut guard) = per_app_status.write() {
+        *guard = status;
+    }
 }
 
 async fn run_apps_loop<E, W>(ctx: AppsLoopContext, mut emit_fn: E, mut warn_fn: W)
@@ -377,12 +444,28 @@ where
         latest_tick,
         latest_apps_tick,
         exclude_loopback,
+        sock_diag_available,
+        per_app_status,
         storage_writer,
         desktop_index,
     } = ctx;
     let sock_diag = match tokio::task::spawn_blocking(SockDiag::new).await {
-        Ok(Ok(sd)) => sd,
+        Ok(Ok(sd)) => {
+            set_per_app_state(
+                &sock_diag_available,
+                &per_app_status,
+                true,
+                PerAppStatus::Active,
+            );
+            sd
+        }
         Ok(Err(err)) => {
+            set_per_app_state(
+                &sock_diag_available,
+                &per_app_status,
+                false,
+                PerAppStatus::Unavailable,
+            );
             tracing::warn!(error = %err, "sock_diag unavailable at startup; disabling per-app collection");
             warn_fn(
                 "SOCK_DIAG_UNAVAILABLE",
@@ -391,6 +474,12 @@ where
             return;
         }
         Err(err) => {
+            set_per_app_state(
+                &sock_diag_available,
+                &per_app_status,
+                false,
+                PerAppStatus::Unavailable,
+            );
             tracing::warn!(error = %err, "sock_diag initialization task failed; disabling per-app collection");
             return;
         }
@@ -490,6 +579,12 @@ where
                         ),
                     )) => {
                         tracing::warn!(error = %err, "permanent sock_diag error; disabling per-app collection");
+                        set_per_app_state(
+                            &sock_diag_available,
+                            &per_app_status,
+                            false,
+                            PerAppStatus::Unavailable,
+                        );
                         warn_fn(
                             "SOCK_DIAG_UNAVAILABLE",
                             format!("Per-app bandwidth collection disabled: {err}"),
@@ -497,6 +592,12 @@ where
                         break;
                     }
                     Err(err) => {
+                        set_per_app_state(
+                            &sock_diag_available,
+                            &per_app_status,
+                            false,
+                            PerAppStatus::Unavailable,
+                        );
                         tracing::warn!(error = %err, "per-app collector blocking task failed; stopping per-app collection");
                         break;
                     }

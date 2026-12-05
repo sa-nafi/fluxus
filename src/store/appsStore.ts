@@ -1,5 +1,6 @@
 import { create } from "zustand";
-import { STALE_THRESHOLD_MS, useNetworkStore } from "@/store/networkStore";
+import { STALE_THRESHOLD_MS } from "@/store/networkStore";
+import { useSettingsStore } from "@/store/settingsStore";
 import type { AppSample } from "@/types/generated/AppSample";
 import type { AppsTick } from "@/types/generated/AppsTick";
 
@@ -405,7 +406,7 @@ export const useAppsStore = create<AppsState>()((set) => ({
         return state;
       }
       const sampleIntervalMs =
-        useNetworkStore.getState().settings.sampleIntervalMs;
+        useSettingsStore.getState().settings.sampleIntervalMs;
       const threshold = Math.max(STALE_THRESHOLD_MS, sampleIntervalMs * 2);
       if (nowMs - state.lastTickAtMs <= threshold) {
         return state;

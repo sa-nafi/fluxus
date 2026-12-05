@@ -2,6 +2,14 @@
 
 All notable changes to Fluxus are documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- **Versioned Settings System (`settings.rs`, `models.rs`)**: Replaced `AppSettings` with versioned `Settings` stored atomically (`temp + fsync + rename`) in `app_config_dir/settings.json`, featuring per-field validation/defaults, corrupt file quarantine (`settings.json.bad` + `"fluxus://warning"`), one-time migration from Phase 1/2 `app_data_dir/settings.json`, `RwLock`-backed `SettingsStore`, `"settings://changed"` events, live application of `sampleIntervalMs` / `excludeLoopback` / `retentionDays`, `reset_settings`, and deprecated one-off wrappers.
+- **Data Management & Diagnostics (`storage.rs`, `commands.rs`)**: Added `get_db_info`, manual + startup + daily retention pruning (`prune_now`), busy-flagged non-blocking `vacuum_db`, SQLite online `backup_database` (via `rusqlite` `backup` feature), validated pre-launch staged `restore_database` (creating timestamped safety backups and returning `"restart required"`), `"RESET"` token enforcement on `reset_usage_data`, and privacy-sanitized `get_diagnostics` (`$HOME` redacted to `~`, no hostnames/usernames/IPs).
+- **Settings Page & Store (`settingsStore.ts`, `SettingsView.tsx`)**: Replaced `<SettingsDialog />` with a fourth top-level **Settings** tab (General, Data, Privacy with live table row counts, About with copyable diagnostics), optimistic updates with rollback on error, and confirmation dialogs for Restore and Reset (`RESET`).
+
 ## [0.2.0] - 2026-12-05
 
 ### Added

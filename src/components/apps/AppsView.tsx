@@ -13,9 +13,12 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Skeleton } from "@/components/ui/skeleton";
-import { updateSettings } from "@/lib/tauri";
 import { useAppsStore } from "@/store/appsStore";
 import { ALL_INTERFACES_KEY, useNetworkStore } from "@/store/networkStore";
+import {
+  APPS_LIMITATIONS_BANNER_ID,
+  useSettingsStore,
+} from "@/store/settingsStore";
 
 function AppsLoadingSkeleton() {
   return (
@@ -54,23 +57,21 @@ export function AppsView() {
       latestTick: state.latestTick,
     })),
   );
-  const { settings, setSettings, selectedInterface } = useNetworkStore(
+  const selectedInterface = useNetworkStore((state) => state.selectedInterface);
+  const { dismissedBanners, dismissBanner } = useSettingsStore(
     useShallow((state) => ({
-      settings: state.settings,
-      setSettings: state.setSettings,
-      selectedInterface: state.selectedInterface,
+      dismissedBanners: state.settings.dismissedBanners,
+      dismissBanner: state.dismissBanner,
     })),
   );
+  const bannerDismissed = dismissedBanners.includes(APPS_LIMITATIONS_BANNER_ID);
   const [limitsOpen, setLimitsOpen] = useState(false);
 
   async function handleDismissBanner() {
-    const next = { ...settings, appsBannerDismissed: true };
-    setSettings(next);
     try {
-      const saved = await updateSettings(next);
-      setSettings(saved);
+      await dismissBanner(APPS_LIMITATIONS_BANNER_ID);
     } catch {
-      // Non-fatal: keep dismissed locally for this session if settings write fails.
+      // Non-fatal: surface cleanly without disrupting the Apps view.
     }
   }
 
@@ -83,7 +84,7 @@ export function AppsView() {
 
   return (
     <div className="space-y-4">
-      {!settings.appsBannerDismissed && (
+      {!bannerDismissed && (
         <div
           role="note"
           className="flex items-start justify-between gap-3 rounded-lg border border-border bg-muted/40 px-4 py-3 text-sm"

@@ -1,20 +1,40 @@
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use tauri::State;
+use tauri::{AppHandle, Emitter, State};
 
 use crate::app_identity::{AppIconResolver, DesktopIndexStore};
 use crate::interfaces;
 use crate::models::{
-    AppSettings, AppUsage, AppsTick, DayUsage, ExportFormat, ExportScope, InterfaceUsage,
-    MonthUsage, NetworkTick, TotalUsage, WarningEvent,
+    AppUsage, AppsTick, DayUsage, DbInfo, DiagnosticsInfo, ExportFormat, ExportScope,
+    InterfaceUsage, MonthUsage, NetworkTick, RestoreResult, Settings, SettingsPatch, TotalUsage,
+    UpdateSettingsResult, VacuumResult, WarningEvent,
 };
-use crate::sampler::{SamplerHandle, WarningState};
+use crate::sampler::{SETTINGS_CHANGED_EVENT, SamplerHandle, WarningState};
 use crate::settings::SettingsStore;
-use crate::storage::UsageStorage;
+use crate::storage::{self, UsageStorage};
 
 /// Managed wrapper around optional SQLite storage so the Live view keeps working if DB init fails.
 #[derive(Debug, Clone)]
 pub struct StorageState(pub Option<Arc<UsageStorage>>);
+
+/// Managed path to `fluxus.db` (available even when SQLite init failed and `StorageState` is `None`).
+#[derive(Debug, Clone)]
+pub struct DbPathState(pub PathBuf);
+
+fn apply_live_settings(sampler: &SamplerHandle, settings: &Settings) -> Result<(), String> {
+    sampler.set_interval_ms(settings.sample_interval_ms)?;
+    sampler.set_exclude_loopback(settings.exclude_loopback);
+    sampler.set_retention_days(settings.retention_days);
+    Ok(())
+}
+
+fn emit_settings_changed(app: &AppHandle, settings: &Settings) {
+    if let Err(err) = app.emit(SETTINGS_CHANGED_EVENT, settings) {
+        tracing::warn!(error = %err, "failed to emit settings://changed event");
+    }
+}
 
 /// Returns the most recently sampled network tick, or a zeroed tick if none exists yet.
 #[tauri::command]
@@ -28,10 +48,20 @@ pub async fn get_apps_snapshot(state: State<'_, SamplerHandle>) -> Result<AppsTi
     Ok(state.apps_snapshot().await)
 }
 
-/// Controls whether loopback-only TCP sockets are excluded from per-app stats.
+/// Deprecated: use `update_settings({ excludeLoopback })` instead.
+#[deprecated(note = "Use update_settings({ excludeLoopback }) instead")]
 #[tauri::command]
-pub fn set_exclude_loopback(exclude: bool, state: State<'_, SamplerHandle>) -> Result<(), String> {
-    state.set_exclude_loopback(exclude);
+pub async fn set_exclude_loopback(
+    exclude: bool,
+    app: AppHandle,
+    sampler: State<'_, SamplerHandle>,
+    store: State<'_, Arc<SettingsStore>>,
+) -> Result<(), String> {
+    let patch = SettingsPatch {
+        exclude_loopback: Some(exclude),
+        ..SettingsPatch::default()
+    };
+    update_settings(patch, app, sampler, store).await?;
     Ok(())
 }
 
@@ -75,10 +105,21 @@ pub async fn list_interfaces(state: State<'_, SamplerHandle>) -> Result<Vec<Stri
     Ok(names)
 }
 
-/// Updates the background sampler polling interval in milliseconds (clamped to `250..=10_000`).
+/// Deprecated: use `update_settings({ sampleIntervalMs })` instead.
+#[deprecated(note = "Use update_settings({ sampleIntervalMs }) instead")]
 #[tauri::command]
-pub fn set_sample_interval(ms: u64, state: State<'_, SamplerHandle>) -> Result<(), String> {
-    state.set_interval_ms(ms)
+pub async fn set_sample_interval(
+    ms: u64,
+    app: AppHandle,
+    sampler: State<'_, SamplerHandle>,
+    store: State<'_, Arc<SettingsStore>>,
+) -> Result<(), String> {
+    let patch = SettingsPatch {
+        sample_interval_ms: Some(ms),
+        ..SettingsPatch::default()
+    };
+    update_settings(patch, app, sampler, store).await?;
+    Ok(())
 }
 
 /// Returns any non-fatal backend warnings recorded since startup.
@@ -89,25 +130,48 @@ pub fn get_warnings(state: State<'_, Arc<WarningState>>) -> Vec<WarningEvent> {
 
 /// Returns persisted application settings.
 #[tauri::command]
-pub fn get_settings(state: State<'_, Arc<SettingsStore>>) -> Result<AppSettings, String> {
+pub fn get_settings(state: State<'_, Arc<SettingsStore>>) -> Result<Settings, String> {
     state.get().map_err(|err| err.to_string())
 }
 
-/// Updates and persists application settings, immediately applying any sample interval change.
+/// Applies a partial settings patch, validates/clamps fields, persists atomically,
+/// applies live settings (`sampleIntervalMs`, `excludeLoopback`, `retentionDays`),
+/// and emits `"settings://changed"`.
 #[tauri::command]
 pub async fn update_settings(
-    settings: AppSettings,
+    patch: SettingsPatch,
+    app: AppHandle,
     sampler: State<'_, SamplerHandle>,
     store: State<'_, Arc<SettingsStore>>,
-) -> Result<AppSettings, String> {
+) -> Result<UpdateSettingsResult, String> {
     let store = Arc::clone(&*store);
-    let saved = tokio::task::spawn_blocking(move || store.update(settings))
+    let result = tokio::task::spawn_blocking(move || store.update_patch(patch))
         .await
         .map_err(|err| format!("settings update task failed: {err}"))?
         .map_err(|err| err.to_string())?;
 
-    sampler.set_interval_ms(saved.sample_interval_ms)?;
-    Ok(saved)
+    apply_live_settings(&sampler, &result.settings)?;
+    emit_settings_changed(&app, &result.settings);
+    Ok(result)
+}
+
+/// Resets all user preferences to [`Settings::default()`], applies them live,
+/// and emits `"settings://changed"`.
+#[tauri::command]
+pub async fn reset_settings(
+    app: AppHandle,
+    sampler: State<'_, SamplerHandle>,
+    store: State<'_, Arc<SettingsStore>>,
+) -> Result<Settings, String> {
+    let store = Arc::clone(&*store);
+    let defaults = tokio::task::spawn_blocking(move || store.reset())
+        .await
+        .map_err(|err| format!("settings reset task failed: {err}"))?
+        .map_err(|err| err.to_string())?;
+
+    apply_live_settings(&sampler, &defaults)?;
+    emit_settings_changed(&app, &defaults);
+    Ok(defaults)
 }
 
 async fn run_storage_query<T, F>(
@@ -132,6 +196,102 @@ where
     })
     .await
     .map_err(|err| format!("storage query task failed: {err}"))?
+}
+
+/// Returns database path, sizes, live per-table row counts, bucket bounds, and schema version.
+#[tauri::command]
+pub async fn get_db_info(
+    sampler: State<'_, SamplerHandle>,
+    storage: State<'_, StorageState>,
+) -> Result<DbInfo, String> {
+    run_storage_query(sampler, storage, |db| db.db_info()).await
+}
+
+/// Applies the configured `retentionDays` immediately and returns the number of deleted rows.
+#[tauri::command]
+pub async fn prune_now(
+    sampler: State<'_, SamplerHandle>,
+    storage: State<'_, StorageState>,
+    store: State<'_, Arc<SettingsStore>>,
+) -> Result<u64, String> {
+    let retention_days = store.get().map_err(|err| err.to_string())?.retention_days;
+    let Some(days) = retention_days.filter(|&d| d > 0) else {
+        return Ok(0);
+    };
+
+    run_storage_query(sampler, storage, move |db| {
+        let deleted = db.prune_older_than_days(days, storage::current_utc_secs())?;
+        Ok(u64::try_from(deleted).unwrap_or(u64::MAX))
+    })
+    .await
+}
+
+/// Runs `VACUUM` on a blocking thread with a busy flag while the sampler continues queueing writes.
+#[tauri::command]
+pub async fn vacuum_db(
+    sampler: State<'_, SamplerHandle>,
+    storage: State<'_, StorageState>,
+) -> Result<VacuumResult, String> {
+    let db = storage.0.clone().ok_or_else(|| {
+        "Persistent storage is unavailable (running in live-only mode)".to_string()
+    })?;
+    let writer = sampler.storage_writer();
+
+    tokio::task::spawn_blocking(move || {
+        if let Some(writer) = writer {
+            writer.flush().map_err(|err| err.to_string())?;
+        }
+        db.vacuum().map_err(|err| err.to_string())
+    })
+    .await
+    .map_err(|err| format!("vacuum task failed: {err}"))?
+}
+
+/// Creates a consistent online SQLite backup at `dest_path` while Fluxus continues running.
+#[tauri::command]
+pub async fn backup_database(
+    dest_path: String,
+    sampler: State<'_, SamplerHandle>,
+    storage: State<'_, StorageState>,
+) -> Result<(), String> {
+    let db = storage.0.clone().ok_or_else(|| {
+        "Persistent storage is unavailable (running in live-only mode)".to_string()
+    })?;
+    let writer = sampler.storage_writer();
+
+    tokio::task::spawn_blocking(move || {
+        if let Some(writer) = writer {
+            writer.flush().map_err(|err| err.to_string())?;
+        }
+        db.backup_to(Path::new(&dest_path))
+            .map_err(|err| err.to_string())
+    })
+    .await
+    .map_err(|err| format!("backup task failed: {err}"))?
+}
+
+/// Validates a backup database, creates a timestamped safety backup, and stages the file
+/// to be applied on next launch before opening SQLite.
+#[tauri::command]
+pub async fn restore_database(
+    src_path: String,
+    sampler: State<'_, SamplerHandle>,
+    storage: State<'_, StorageState>,
+) -> Result<RestoreResult, String> {
+    let db = storage.0.clone().ok_or_else(|| {
+        "Persistent storage is unavailable (running in live-only mode)".to_string()
+    })?;
+    let writer = sampler.storage_writer();
+
+    tokio::task::spawn_blocking(move || {
+        if let Some(writer) = writer {
+            writer.flush().map_err(|err| err.to_string())?;
+        }
+        db.stage_restore(Path::new(&src_path))
+            .map_err(|err| err.to_string())
+    })
+    .await
+    .map_err(|err| format!("restore staging task failed: {err}"))?
 }
 
 /// Returns all-time persisted receive and transmit totals.
@@ -277,12 +437,27 @@ pub async fn write_export_file(
         .map_err(|err| format!("failed to write export file: {err}"))
 }
 
+/// Validates that the caller supplied the exact `"RESET"` confirmation token.
+pub fn verify_reset_token(confirmation_token: &str) -> Result<(), String> {
+    if confirmation_token != "RESET" {
+        return Err(
+            "Confirmation token \"RESET\" is required to clear all usage data.".to_string(),
+        );
+    }
+    Ok(())
+}
+
 /// Clears all persisted usage history and discards unflushed in-memory deltas.
+///
+/// Requires `confirmation_token == "RESET"` to prevent accidental invocation.
 #[tauri::command]
 pub async fn reset_usage_data(
+    confirmation_token: String,
     sampler: State<'_, SamplerHandle>,
     storage: State<'_, StorageState>,
 ) -> Result<(), String> {
+    verify_reset_token(&confirmation_token)?;
+
     let db = storage.0.clone().ok_or_else(|| {
         "Persistent storage is unavailable (running in live-only mode)".to_string()
     })?;
@@ -296,4 +471,141 @@ pub async fn reset_usage_data(
     })
     .await
     .map_err(|err| format!("reset usage task failed: {err}"))?
+}
+
+/// Returns privacy-safe runtime diagnostics without hostnames, usernames, or IP addresses.
+#[tauri::command]
+pub async fn get_diagnostics(
+    app: AppHandle,
+    sampler: State<'_, SamplerHandle>,
+    store: State<'_, Arc<SettingsStore>>,
+    db_path: State<'_, DbPathState>,
+) -> Result<DiagnosticsInfo, String> {
+    let app_version = app.package_info().version.to_string();
+    let tauri_version = tauri::VERSION.to_string();
+    let webview_version = tauri::webview_version().unwrap_or_else(|_| "unknown".to_string());
+    let sock_diag_available = sampler.sock_diag_available();
+    let per_app_status = sampler.per_app_status();
+    let sampler_running = sampler.is_running();
+    let uptime_secs = sampler.uptime_secs();
+    let db_path_buf = db_path.0.clone();
+    let settings_path_buf = store.path().to_path_buf();
+
+    let (kernel, distro, db_path_str, settings_path_str) = tokio::task::spawn_blocking(move || {
+        (
+            read_kernel_release(),
+            read_linux_distro(),
+            redact_home_path(&db_path_buf),
+            redact_home_path(&settings_path_buf),
+        )
+    })
+    .await
+    .map_err(|err| format!("diagnostics task failed: {err}"))?;
+
+    Ok(DiagnosticsInfo {
+        app_version,
+        tauri_version,
+        webview_version,
+        kernel,
+        distro,
+        sock_diag_available,
+        per_app_status,
+        db_path: db_path_str,
+        settings_path: settings_path_str,
+        sampler_running,
+        uptime_secs,
+    })
+}
+
+fn read_kernel_release() -> String {
+    fs::read_to_string("/proc/sys/kernel/osrelease")
+        .map(|s| s.trim().to_string())
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+fn read_linux_distro() -> String {
+    for candidate in ["/etc/os-release", "/usr/lib/os-release"] {
+        if let Ok(raw) = fs::read_to_string(candidate)
+            && let Some(distro) = parse_os_release(&raw)
+        {
+            return distro;
+        }
+    }
+    "Linux".to_string()
+}
+
+fn parse_os_release(raw: &str) -> Option<String> {
+    let mut name: Option<String> = None;
+    let mut version_id: Option<String> = None;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some(val) = trimmed.strip_prefix("PRETTY_NAME=") {
+            let unquoted = val.trim_matches('"').trim_matches('\'').trim();
+            if !unquoted.is_empty() {
+                return Some(unquoted.to_string());
+            }
+        } else if let Some(val) = trimmed.strip_prefix("NAME=") {
+            name = Some(val.trim_matches('"').trim_matches('\'').trim().to_string());
+        } else if let Some(val) = trimmed.strip_prefix("VERSION_ID=") {
+            version_id = Some(val.trim_matches('"').trim_matches('\'').trim().to_string());
+        }
+    }
+    match (name, version_id) {
+        (Some(n), Some(v)) if !n.is_empty() => Some(format!("{n} {v}")),
+        (Some(n), _) if !n.is_empty() => Some(n),
+        _ => None,
+    }
+}
+
+/// Redacts `$HOME` (and `/home/<username>` prefixes) to `~` so diagnostics never leak usernames.
+pub fn redact_home_path(path: &Path) -> String {
+    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty())
+        && let Ok(rel) = path.strip_prefix(Path::new(&home))
+    {
+        return if rel.as_os_str().is_empty() {
+            "~".to_string()
+        } else {
+            format!("~/{}", rel.display())
+        };
+    }
+
+    let raw = path.display().to_string();
+    if let Some(rest) = raw.strip_prefix("/home/") {
+        if let Some((_, tail)) = rest.split_once('/') {
+            return format!("~/{tail}");
+        }
+        return "~".to_string();
+    }
+    raw
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_os_release_and_redacts_home_usernames() {
+        let sample = "NAME=\"Ubuntu\"\nPRETTY_NAME=\"Ubuntu 24.04.1 LTS\"\nVERSION_ID=\"24.04\"\n";
+        assert_eq!(
+            parse_os_release(sample).as_deref(),
+            Some("Ubuntu 24.04.1 LTS")
+        );
+
+        let fallback = "NAME=\"Arch Linux\"\n";
+        assert_eq!(parse_os_release(fallback).as_deref(), Some("Arch Linux"));
+
+        let home_path = Path::new("/home/secretuser/.local/share/com.fluxus.app/fluxus.db");
+        let redacted = redact_home_path(home_path);
+        assert!(
+            !redacted.contains("secretuser"),
+            "redacted path leaked username: {redacted}"
+        );
+
+        assert!(verify_reset_token("").is_err());
+        assert!(verify_reset_token("reset").is_err());
+        assert!(verify_reset_token("RESET ").is_err());
+        assert!(verify_reset_token("RESET").is_ok());
+    }
 }

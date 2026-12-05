@@ -1,16 +1,22 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { save } from "@tauri-apps/plugin-dialog";
-import type { AppSettings } from "@/types/generated/AppSettings";
+import { open, save } from "@tauri-apps/plugin-dialog";
 import type { AppUsage } from "@/types/generated/AppUsage";
 import type { AppsTick } from "@/types/generated/AppsTick";
 import type { DayUsage } from "@/types/generated/DayUsage";
+import type { DbInfo } from "@/types/generated/DbInfo";
+import type { DiagnosticsInfo } from "@/types/generated/DiagnosticsInfo";
 import type { ExportFormat } from "@/types/generated/ExportFormat";
 import type { ExportScope } from "@/types/generated/ExportScope";
 import type { InterfaceUsage } from "@/types/generated/InterfaceUsage";
 import type { MonthUsage } from "@/types/generated/MonthUsage";
 import type { NetworkTick } from "@/types/generated/NetworkTick";
+import type { RestoreResult } from "@/types/generated/RestoreResult";
+import type { Settings } from "@/types/generated/Settings";
+import type { SettingsPatch } from "@/types/generated/SettingsPatch";
 import type { TotalUsage } from "@/types/generated/TotalUsage";
+import type { UpdateSettingsResult } from "@/types/generated/UpdateSettingsResult";
+import type { VacuumResult } from "@/types/generated/VacuumResult";
 import type { WarningEvent } from "@/types/generated/WarningEvent";
 
 /** Tauri event emitted once per sampler tick. */
@@ -19,6 +25,8 @@ export const NETWORK_TICK_EVENT = "network://tick";
 export const NETWORK_APPS_EVENT = "network://apps";
 /** Tauri event emitted for non-fatal backend warnings. */
 export const WARNING_EVENT = "fluxus://warning";
+/** Tauri event emitted whenever application settings change. */
+export const SETTINGS_CHANGED_EVENT = "settings://changed";
 
 /** Returns the most recent network tick, or a zeroed tick if none has been sampled yet. */
 export function getSnapshot(): Promise<NetworkTick> {
@@ -30,7 +38,10 @@ export function getAppsSnapshot(): Promise<AppsTick> {
   return invoke<AppsTick>("get_apps_snapshot");
 }
 
-/** Updates whether loopback-only TCP sockets are excluded from per-app tracking. */
+/**
+ * Deprecated: use `updateSettings({ excludeLoopback })` instead.
+ * @deprecated
+ */
 export function setExcludeLoopback(exclude: boolean): Promise<void> {
   return invoke<void>("set_exclude_loopback", { exclude });
 }
@@ -50,7 +61,10 @@ export function listInterfaces(): Promise<string[]> {
   return invoke<string[]>("list_interfaces");
 }
 
-/** Updates the sampler interval in milliseconds (clamped server-side to 250..=10000). */
+/**
+ * Deprecated: use `updateSettings({ sampleIntervalMs })` instead.
+ * @deprecated
+ */
 export function setSampleInterval(ms: number): Promise<void> {
   return invoke<void>("set_sample_interval", { ms });
 }
@@ -79,19 +93,63 @@ export function onWarning(
   return listen<WarningEvent>(WARNING_EVENT, (event) => cb(event.payload));
 }
 
+/** Subscribes to live `settings://changed` events and returns an unlisten function. */
+export function onSettingsChanged(
+  cb: (settings: Settings) => void,
+): Promise<UnlistenFn> {
+  return listen<Settings>(SETTINGS_CHANGED_EVENT, (event) => cb(event.payload));
+}
+
 /** Returns persisted application settings. */
-export function getSettings(): Promise<AppSettings> {
-  return invoke<AppSettings>("get_settings");
+export function getSettings(): Promise<Settings> {
+  return invoke<Settings>("get_settings");
 }
 
-/** Saves and applies updated application settings. */
-export function updateSettings(settings: AppSettings): Promise<AppSettings> {
-  return invoke<AppSettings>("update_settings", { settings });
+/** Applies a partial settings update, returning the saved `Settings` and any adjusted fields. */
+export function updateSettings(
+  patch: SettingsPatch,
+): Promise<UpdateSettingsResult> {
+  return invoke<UpdateSettingsResult>("update_settings", { patch });
 }
 
-/** Clears all persisted usage history and unflushed in-memory deltas. */
-export function resetUsageData(): Promise<void> {
-  return invoke<void>("reset_usage_data");
+/** Resets all preferences to backend defaults and returns the resulting `Settings`. */
+export function resetSettings(): Promise<Settings> {
+  return invoke<Settings>("reset_settings");
+}
+
+/** Clears all persisted usage history; requires `confirmationToken === "RESET"`. */
+export function resetUsageData(confirmationToken: string): Promise<void> {
+  return invoke<void>("reset_usage_data", { confirmationToken });
+}
+
+/** Returns SQLite database path, sizes, live per-table row counts, and bucket bounds. */
+export function getDbInfo(): Promise<DbInfo> {
+  return invoke<DbInfo>("get_db_info");
+}
+
+/** Applies configured retention policy immediately and returns deleted row count. */
+export function pruneNow(): Promise<number> {
+  return invoke<number>("prune_now");
+}
+
+/** Runs SQLite `VACUUM` safely in the background and returns before/after byte sizes. */
+export function vacuumDb(): Promise<VacuumResult> {
+  return invoke<VacuumResult>("vacuum_db");
+}
+
+/** Creates a consistent online SQLite backup at `destPath`. */
+export function backupDatabase(destPath: string): Promise<void> {
+  return invoke<void>("backup_database", { destPath });
+}
+
+/** Validates and stages a SQLite backup file to be restored on next application launch. */
+export function restoreDatabase(srcPath: string): Promise<RestoreResult> {
+  return invoke<RestoreResult>("restore_database", { srcPath });
+}
+
+/** Returns privacy-safe runtime and environment diagnostics. */
+export function getDiagnostics(): Promise<DiagnosticsInfo> {
+  return invoke<DiagnosticsInfo>("get_diagnostics");
 }
 
 /** Returns all-time persisted receive and transmit byte totals. */
@@ -192,6 +250,36 @@ export function saveExportDialog(
       },
     ],
   });
+}
+
+/** Opens the native OS save dialog for backing up the SQLite database. */
+export function saveBackupDialog(
+  defaultFilename: string,
+): Promise<string | null> {
+  return save({
+    defaultPath: defaultFilename,
+    filters: [
+      {
+        name: "SQLite Database",
+        extensions: ["db", "sqlite", "sqlite3"],
+      },
+    ],
+  });
+}
+
+/** Opens the native OS file picker for selecting a SQLite backup file to restore. */
+export async function openRestoreDialog(): Promise<string | null> {
+  const selected = await open({
+    multiple: false,
+    directory: false,
+    filters: [
+      {
+        name: "SQLite Database",
+        extensions: ["db", "sqlite", "sqlite3", "bak"],
+      },
+    ],
+  });
+  return typeof selected === "string" ? selected : null;
 }
 
 /** Writes exported CSV or JSON usage data to `path` via the Rust backend. */

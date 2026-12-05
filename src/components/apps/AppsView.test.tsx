@@ -10,6 +10,11 @@ import { AppsView } from "@/components/apps/AppsView";
 import { useAppIconStore } from "@/store/appIconStore";
 import { useAppsStore } from "@/store/appsStore";
 import { useNetworkStore } from "@/store/networkStore";
+import {
+  APPS_LIMITATIONS_BANNER_ID,
+  DEFAULT_SETTINGS,
+  useSettingsStore,
+} from "@/store/settingsStore";
 import type { AppSample } from "@/types/generated/AppSample";
 import type { AppsTick } from "@/types/generated/AppsTick";
 
@@ -78,6 +83,7 @@ describe("AppsView", () => {
     vi.clearAllMocks();
     useAppsStore.getState().reset();
     useNetworkStore.getState().reset();
+    useSettingsStore.getState().reset();
     useAppIconStore.getState().reset();
     vi.stubGlobal("ResizeObserver", MockResizeObserver);
   });
@@ -155,9 +161,11 @@ describe("AppsView", () => {
       txBytes: 524_288,
     });
     mockUpdateSettings.mockResolvedValue({
-      sampleIntervalMs: 1_000,
-      theme: "system",
-      appsBannerDismissed: true,
+      settings: {
+        ...DEFAULT_SETTINGS,
+        dismissedBanners: [APPS_LIMITATIONS_BANNER_ID],
+      },
+      adjusted: [],
     });
 
     useAppsStore.getState().pushTick(
@@ -233,13 +241,11 @@ describe("AppsView", () => {
       ).toBeInTheDocument();
     });
 
-    // Dismiss banner persists appsBannerDismissed
+    // Dismiss banner persists dismissedBanners
     fireEvent.click(screen.getByRole("button", { name: "Dismiss notice" }));
     await waitFor(() => {
       expect(mockUpdateSettings).toHaveBeenCalledWith({
-        sampleIntervalMs: 1_000,
-        theme: "system",
-        appsBannerDismissed: true,
+        dismissedBanners: [APPS_LIMITATIONS_BANNER_ID],
       });
     });
   });

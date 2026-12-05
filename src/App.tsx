@@ -1,16 +1,17 @@
 import { useState } from "react";
+import { Settings as SettingsIcon } from "lucide-react";
 import { AppsView } from "@/components/apps/AppsView";
 import { Dashboard } from "@/components/Dashboard";
 import { HistoryView } from "@/components/history/HistoryView";
 import { InterfaceSelect } from "@/components/InterfaceSelect";
-import { SettingsDialog } from "@/components/SettingsDialog";
+import { SettingsView } from "@/components/settings/SettingsView";
 import { StatusBadge } from "@/components/StatusBadge";
 import { WarningToaster } from "@/components/WarningToaster";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useAppsFeed } from "@/hooks/useAppsFeed";
 import { useNetworkFeed } from "@/hooks/useNetworkFeed";
 
-type AppTab = "live" | "apps" | "history";
+type AppTab = "live" | "apps" | "history" | "settings";
 
 function App() {
   useNetworkFeed();
@@ -21,7 +22,12 @@ function App() {
     <Tabs
       value={activeTab}
       onValueChange={(value) => {
-        if (value === "live" || value === "apps" || value === "history") {
+        if (
+          value === "live" ||
+          value === "apps" ||
+          value === "history" ||
+          value === "settings"
+        ) {
           setActiveTab(value);
         }
       }}
@@ -39,9 +45,12 @@ function App() {
               <TabsTrigger value="live">Live</TabsTrigger>
               <TabsTrigger value="apps">Apps</TabsTrigger>
               <TabsTrigger value="history">History</TabsTrigger>
+              <TabsTrigger value="settings" className="gap-1.5">
+                <SettingsIcon aria-hidden="true" className="size-3.5" />
+                <span>Settings</span>
+              </TabsTrigger>
             </TabsList>
             {activeTab === "live" && <InterfaceSelect />}
-            <SettingsDialog />
           </div>
         </div>
       </header>
@@ -63,6 +72,9 @@ function App() {
         </TabsContent>
         <TabsContent value="history">
           <HistoryView isActive={activeTab === "history"} />
+        </TabsContent>
+        <TabsContent value="settings">
+          <SettingsView isActive={activeTab === "settings"} />
         </TabsContent>
       </main>
 

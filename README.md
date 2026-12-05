@@ -85,15 +85,13 @@ Fluxus is strictly local and never performs network requests or telemetry. All s
   - `apps(app_id, display_name, exe_path, first_seen, last_seen)` — resolved executable/script identifier and display name
   - `app_usage_hourly(bucket_start, app_id, rx_bytes, tx_bytes)` — UTC hour-aligned per-app byte totals
   - `meta(key, value)` — schema version (`2`)
-- **Persisted in `settings.json`:** `sampleIntervalMs`, `theme`, `appsBannerDismissed`.
+- **Persisted in `settings.json`:** `version`, `sampleIntervalMs`, `theme`, `excludeLoopback`, `retentionDays`, `timezone`, `closeToTray`, `startMinimized`, `autostart`, `notificationsEnabled`, and `dismissedBanners`.
 - **Never stored or emitted:** packet payloads, URLs, DNS names, hostnames, remote IP addresses, port tuples, or socket/connection history (only an in-memory live `connectionCount` and active OS PIDs are emitted for the live UI).
 
 ## Data Storage & Settings
 
-Persistent files live in Tauri's Linux `app_data_dir` (default `~/.local/share/com.fluxus.app/`, or `$XDG_DATA_HOME/com.fluxus.app/`):
-
-- `fluxus.db` — SQLite database (WAL mode) with schema v2 (`usage_hourly`, `apps`, `app_usage_hourly`, `meta`).
-- `settings.json` — User preferences (`sampleIntervalMs`, `theme`, `appsBannerDismissed`).
+- **Usage database (`fluxus.db`):** lives in Tauri's Linux `app_data_dir` (default `~/.local/share/com.fluxus.app/`, or `$XDG_DATA_HOME/com.fluxus.app/`) — SQLite WAL mode with schema v2 (`usage_hourly`, `apps`, `app_usage_hourly`, `meta`), online backup, validated staged restore, retention pruning, and `VACUUM` tools in the **Settings → Data** section.
+- **Preferences (`settings.json`):** lives in Tauri's Linux `app_config_dir` (default `~/.config/com.fluxus.app/`, or `$XDG_CONFIG_HOME/com.fluxus.app/`), written atomically with per-field validation/defaults and automatic one-time migration from earlier `app_data_dir/settings.json` installs. Corrupt files are quarantined to `settings.json.bad` and replaced with defaults via a non-fatal warning.
 
 If the database fails to open (for example, corrupt file or read-only disk), Fluxus falls back to live-only mode and surfaces a non-fatal warning toast instead of failing to start. If `NETLINK_SOCK_DIAG` is unsupported by the kernel, Fluxus surfaces one warning and keeps interface-level Live & History monitoring working.
 
@@ -111,7 +109,7 @@ If the database fails to open (for example, corrupt file or read-only disk), Flu
 fluxus/
 ├── src/                      # React frontend
 │   ├── components/           # Live dashboard, apps/, history/, AppIcon, settings, ui/
-│   ├── store/                # Zustand stores (networkStore, appsStore, historyStore, appIconStore)
+│   ├── store/                # Zustand stores (networkStore, appsStore, historyStore, settingsStore, appIconStore)
 │   ├── hooks/                # Tauri feed & listener hooks (useNetworkFeed, useAppsFeed)
 │   ├── lib/                  # Formatters, history helpers, Tauri IPC wrappers
 │   ├── types/generated/      # TypeScript types generated from Rust via ts-rs

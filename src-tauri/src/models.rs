@@ -1,4 +1,4 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use ts_rs::TS;
 
 /// Per-interface bandwidth rates and cumulative kernel byte counters.
@@ -243,29 +243,265 @@ pub enum ThemePreference {
     Dark,
 }
 
-/// User-configurable application settings persisted in `settings.json`.
+/// Current settings file format version.
+pub const CURRENT_SETTINGS_VERSION: u32 = 1;
+/// Banner ID for the Phase 2 per-app TCP/UDP limitations notice.
+pub const APPS_LIMITATIONS_BANNER_ID: &str = "apps_limitations";
+
+fn default_settings_version() -> u32 {
+    CURRENT_SETTINGS_VERSION
+}
+
+fn default_sample_interval_ms() -> u64 {
+    1_000
+}
+
+fn default_exclude_loopback() -> bool {
+    true
+}
+
+fn default_timezone() -> String {
+    "auto".to_string()
+}
+
+fn default_notifications_enabled() -> bool {
+    true
+}
+
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
+/// Versioned, validated user preferences persisted in `settings.json`.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 #[ts(rename_all = "camelCase")]
-pub struct AppSettings {
+pub struct Settings {
+    /// Settings schema version.
+    #[serde(default = "default_settings_version")]
+    pub version: u32,
     /// Sampler polling interval in milliseconds (clamped to `250..=10_000`).
+    #[serde(default = "default_sample_interval_ms")]
     #[ts(type = "number")]
     pub sample_interval_ms: u64,
     /// Active UI theme preference.
-    pub theme: ThemePreference,
-    /// Whether the user has dismissed the per-app TCP/UDP explanatory banner.
     #[serde(default)]
-    pub apps_banner_dismissed: bool,
+    pub theme: ThemePreference,
+    /// Whether loopback-only TCP sockets (`127.0.0.0/8`, `::1`) are excluded from per-app stats.
+    #[serde(default = "default_exclude_loopback")]
+    pub exclude_loopback: bool,
+    /// Usage history retention window in days (`None` keeps all history forever).
+    #[serde(default)]
+    pub retention_days: Option<u32>,
+    /// Display timezone (`"auto"` or an IANA timezone name).
+    #[serde(default = "default_timezone")]
+    pub timezone: String,
+    /// Whether closing the main window minimizes to the system tray (used in sub-phase 3.4).
+    #[serde(default)]
+    pub close_to_tray: bool,
+    /// Whether Fluxus starts minimized to the tray (used in sub-phase 3.4).
+    #[serde(default)]
+    pub start_minimized: bool,
+    /// Whether Fluxus launches automatically on desktop login (used in sub-phase 3.4).
+    #[serde(default)]
+    pub autostart: bool,
+    /// Whether desktop cap/alert notifications are enabled (used in sub-phase 3.3).
+    #[serde(default = "default_notifications_enabled")]
+    pub notifications_enabled: bool,
+    /// Identifiers of informational banners dismissed by the user.
+    #[serde(default)]
+    pub dismissed_banners: Vec<String>,
+    // Extension points for sub-phase 3.3 (Data caps & alerts):
+    // #[serde(default)] pub data_caps: Vec<DataCap>,
+    // #[serde(default)] pub alert_rules: Vec<AlertRule>,
 }
 
-impl Default for AppSettings {
+impl Default for Settings {
     fn default() -> Self {
         Self {
-            sample_interval_ms: 1_000,
+            version: CURRENT_SETTINGS_VERSION,
+            sample_interval_ms: default_sample_interval_ms(),
             theme: ThemePreference::System,
-            apps_banner_dismissed: false,
+            exclude_loopback: default_exclude_loopback(),
+            retention_days: None,
+            timezone: default_timezone(),
+            close_to_tray: false,
+            start_minimized: false,
+            autostart: false,
+            notifications_enabled: default_notifications_enabled(),
+            dismissed_banners: Vec::new(),
         }
     }
+}
+
+/// Partial settings update payload accepted by `update_settings`.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq, TS)]
+#[serde(default, rename_all = "camelCase")]
+#[ts(rename_all = "camelCase", optional_fields)]
+pub struct SettingsPatch {
+    /// Updated sampler polling interval in milliseconds.
+    #[ts(optional, type = "number")]
+    pub sample_interval_ms: Option<u64>,
+    /// Updated UI theme preference.
+    pub theme: Option<ThemePreference>,
+    /// Updated loopback exclusion flag for per-app stats.
+    pub exclude_loopback: Option<bool>,
+    /// Updated retention window (`None` omits change, `Some(None)` sets keep forever).
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[ts(optional, type = "number | null")]
+    pub retention_days: Option<Option<u32>>,
+    /// Updated timezone preference (`"auto"` or IANA name).
+    pub timezone: Option<String>,
+    /// Updated close-to-tray preference.
+    pub close_to_tray: Option<bool>,
+    /// Updated start-minimized preference.
+    pub start_minimized: Option<bool>,
+    /// Updated autostart preference.
+    pub autostart: Option<bool>,
+    /// Updated notifications-enabled preference.
+    pub notifications_enabled: Option<bool>,
+    /// Updated list of dismissed banner IDs.
+    pub dismissed_banners: Option<Vec<String>>,
+}
+
+/// Describes a single settings field that was clamped or normalized during validation.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(rename_all = "camelCase")]
+pub struct FieldAdjustment {
+    /// CamelCase field name that was adjusted.
+    pub field: String,
+    /// Human-readable reason explaining the adjustment.
+    pub reason: String,
+}
+
+/// Result returned by `update_settings` containing the persisted `Settings` and any adjusted fields.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(rename_all = "camelCase")]
+pub struct UpdateSettingsResult {
+    /// Validated and persisted settings.
+    pub settings: Settings,
+    /// Fields that were clamped or normalized instead of silently rejected.
+    pub adjusted: Vec<FieldAdjustment>,
+}
+
+/// Row counts across all SQLite tables in `fluxus.db`.
+#[derive(Debug, Clone, Copy, Default, Serialize, PartialEq, Eq, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(rename_all = "camelCase")]
+pub struct DbTableCounts {
+    /// Row count in `usage_hourly`.
+    #[ts(type = "number")]
+    pub usage_hourly: u64,
+    /// Row count in `apps`.
+    #[ts(type = "number")]
+    pub apps: u64,
+    /// Row count in `app_usage_hourly`.
+    #[ts(type = "number")]
+    pub app_usage_hourly: u64,
+    /// Row count in `meta`.
+    #[ts(type = "number")]
+    pub meta: u64,
+}
+
+/// Storage statistics and metadata for the active SQLite usage database.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(rename_all = "camelCase")]
+pub struct DbInfo {
+    /// Filesystem path to the SQLite database file.
+    pub path: String,
+    /// Main database file size in bytes.
+    #[ts(type = "number")]
+    pub size_bytes: u64,
+    /// Write-ahead log (`-wal`) file size in bytes (`0` if absent).
+    #[ts(type = "number")]
+    pub wal_size_bytes: u64,
+    /// Live row counts per database table.
+    pub row_counts: DbTableCounts,
+    /// Earliest persisted bucket timestamp in milliseconds, if any data exists.
+    #[ts(type = "number | null")]
+    pub oldest_bucket_ms: Option<i64>,
+    /// Latest persisted bucket timestamp in milliseconds, if any data exists.
+    #[ts(type = "number | null")]
+    pub newest_bucket_ms: Option<i64>,
+    /// Current database schema version stored in `meta`.
+    pub schema_version: u32,
+}
+
+/// File size metrics reported after running `VACUUM`.
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(rename_all = "camelCase")]
+pub struct VacuumResult {
+    /// Combined DB + WAL size in bytes before vacuuming.
+    #[ts(type = "number")]
+    pub size_before_bytes: u64,
+    /// Combined DB + WAL size in bytes after vacuuming.
+    #[ts(type = "number")]
+    pub size_after_bytes: u64,
+}
+
+/// Result returned when staging a validated backup database for restore on next launch.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(rename_all = "camelCase")]
+pub struct RestoreResult {
+    /// Machine/user status string (`"restart required"`).
+    pub status: String,
+    /// Always `true` when staged successfully; Fluxus applies the staged file on next launch.
+    pub restart_required: bool,
+    /// Path to the timestamped pre-restore safety backup of the current database.
+    pub safety_backup_path: String,
+}
+
+/// Runtime status of the per-app `NETLINK_SOCK_DIAG` collector.
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(rename_all = "lowercase")]
+pub enum PerAppStatus {
+    /// Per-app collector has not completed startup initialization yet.
+    #[default]
+    Initializing,
+    /// Per-app collector is running normally.
+    Active,
+    /// Per-app collector is disabled due to missing kernel support or permissions.
+    Unavailable,
+}
+
+/// Privacy-safe runtime and environment diagnostics for support and bug reports.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(rename_all = "camelCase")]
+pub struct DiagnosticsInfo {
+    /// Fluxus application version.
+    pub app_version: String,
+    /// Tauri framework version.
+    pub tauri_version: String,
+    /// System WebView runtime version.
+    pub webview_version: String,
+    /// Linux kernel release string (from `/proc/sys/kernel/osrelease`; no hostname).
+    pub kernel: String,
+    /// Linux distribution name (from `/etc/os-release`).
+    pub distro: String,
+    /// Whether `NETLINK_SOCK_DIAG` is currently available.
+    pub sock_diag_available: bool,
+    /// Current per-app collector status.
+    pub per_app_status: PerAppStatus,
+    /// Database path (with home directory redacted to `~`).
+    pub db_path: String,
+    /// Settings file path (with home directory redacted to `~`).
+    pub settings_path: String,
+    /// Whether the background network sampler is currently running.
+    pub sampler_running: bool,
+    /// Seconds elapsed since Fluxus started.
+    #[ts(type = "number")]
+    pub uptime_secs: u64,
 }
 
 /// Per-application bandwidth rates, session totals, and active connection count.
@@ -371,7 +607,16 @@ mod tests {
         ExportFormat::export_all(&cfg).expect("export ExportFormat bindings");
         WarningEvent::export_all(&cfg).expect("export WarningEvent bindings");
         ThemePreference::export_all(&cfg).expect("export ThemePreference bindings");
-        AppSettings::export_all(&cfg).expect("export AppSettings bindings");
+        Settings::export_all(&cfg).expect("export Settings bindings");
+        SettingsPatch::export_all(&cfg).expect("export SettingsPatch bindings");
+        FieldAdjustment::export_all(&cfg).expect("export FieldAdjustment bindings");
+        UpdateSettingsResult::export_all(&cfg).expect("export UpdateSettingsResult bindings");
+        DbTableCounts::export_all(&cfg).expect("export DbTableCounts bindings");
+        DbInfo::export_all(&cfg).expect("export DbInfo bindings");
+        VacuumResult::export_all(&cfg).expect("export VacuumResult bindings");
+        RestoreResult::export_all(&cfg).expect("export RestoreResult bindings");
+        PerAppStatus::export_all(&cfg).expect("export PerAppStatus bindings");
+        DiagnosticsInfo::export_all(&cfg).expect("export DiagnosticsInfo bindings");
         AppsTick::export_all(&cfg).expect("export AppsTick bindings");
         AppUsage::export_all(&cfg).expect("export AppUsage bindings");
         AppHourlyUsageRow::export_all(&cfg).expect("export AppHourlyUsageRow bindings");
