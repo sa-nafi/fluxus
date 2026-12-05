@@ -13,9 +13,9 @@ usageHourly: number,
  */
 apps: number, 
 /**
- * Row count in `app_usage_hourly`.
+ * Row count in `app_usage_iface_hourly`.
  */
-appUsageHourly: number, 
+appUsageIfaceHourly: number, 
 /**
  * Row count in `meta`.
  */

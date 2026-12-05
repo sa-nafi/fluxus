@@ -68,7 +68,7 @@ function App() {
           forceMount
           className="data-[state=inactive]:hidden"
         >
-          <AppsView />
+          <AppsView isActive={activeTab === "apps"} />
         </TabsContent>
         <TabsContent value="history">
           <HistoryView isActive={activeTab === "history"} />

@@ -33,10 +33,14 @@ vi.mock("uplot", () => {
 const mockGetAppIcon = vi.fn().mockResolvedValue(null);
 const mockGetAppTotalUsage = vi.fn();
 const mockUpdateSettings = vi.fn();
+const mockListInterfaces = vi.fn().mockResolvedValue(["eth0", "wlan0"]);
+const mockSetAppsScope = vi.fn().mockResolvedValue(undefined);
 
 vi.mock("@/lib/tauri", () => ({
   getAppIcon: (appId: string) => mockGetAppIcon(appId),
   getAppTotalUsage: (appId: string) => mockGetAppTotalUsage(appId),
+  listInterfaces: () => mockListInterfaces(),
+  setAppsScope: (iface: string | null) => mockSetAppsScope(iface),
   updateSettings: (settings: unknown) => mockUpdateSettings(settings),
 }));
 
@@ -65,9 +69,11 @@ function makeTick(
   timestampMs: number,
   apps: AppSample[],
   other = { rxBytesPerSec: 2_048, txBytesPerSec: 512 },
+  iface: string | null = null,
 ): AppsTick {
   return {
     timestampMs,
+    interface: iface,
     apps,
     other,
     stats: {
@@ -248,5 +254,51 @@ describe("AppsView", () => {
         dismissedBanners: [APPS_LIMITATIONS_BANNER_ID],
       });
     });
+  });
+
+  it("initializes interface scope from Live tab, switches scope independently, and shows accuracy note", async () => {
+    useNetworkStore.getState().selectInterface("eth0");
+    useAppsStore
+      .getState()
+      .pushTick(
+        makeTick(
+          1_000,
+          [
+            makeApp({
+              appId: "/usr/bin/curl",
+              name: "Curl",
+              rxBytesPerSec: 500,
+            }),
+          ],
+          { rxBytesPerSec: 0, txBytesPerSec: 0 },
+          "eth0",
+        ),
+        1_000,
+      );
+
+    render(<AppsView isActive />);
+
+    await waitFor(() => {
+      expect(mockListInterfaces).toHaveBeenCalled();
+      expect(mockSetAppsScope).toHaveBeenCalledWith("eth0");
+    });
+
+    expect(
+      screen.getByText(/Matched by each socket's local IP address/i),
+    ).toBeInTheDocument();
+
+    const scopeSelect = screen.getByRole("combobox", {
+      name: "Per-app interface",
+    });
+    expect(scopeSelect).toHaveTextContent("eth0");
+
+    fireEvent.click(scopeSelect);
+    fireEvent.click(await screen.findByRole("option", { name: "wlan0" }));
+
+    await waitFor(() => {
+      expect(mockSetAppsScope).toHaveBeenCalledWith("wlan0");
+    });
+    expect(useAppsStore.getState().selectedInterface).toBe("wlan0");
+    expect(useNetworkStore.getState().selectedInterface).toBe("eth0");
   });
 });

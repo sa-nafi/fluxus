@@ -32,10 +32,10 @@ export function PrivacySection({ dbInfo }: PrivacySectionProps) {
     },
     {
       label: "Hourly per-application totals",
-      table: "app_usage_hourly",
-      count: counts ? counts.appUsageHourly.toLocaleString() : "—",
+      table: "app_usage_iface_hourly",
+      count: counts ? counts.appUsageIfaceHourly.toLocaleString() : "—",
       detail:
-        "UTC hour-aligned acknowledged TCP payload byte deltas per application.",
+        "UTC hour-aligned acknowledged TCP payload byte deltas per application and interface.",
     },
     {
       label: "Database schema metadata",

@@ -1,6 +1,6 @@
 use std::io;
 use std::mem::size_of;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
 use thiserror::Error;
@@ -556,6 +556,7 @@ fn parse_inet_diag_entry(
     let dport = read_u16_be(payload, 6)?;
     let local_ip = parse_ip_addr(family, &payload[8..24])?;
     let remote_ip = parse_ip_addr(family, &payload[24..40])?;
+    let idiag_if = read_u32_ne(payload, 40)?;
     let cookie_lo = u64::from(read_u32_ne(payload, 44)?);
     let cookie_hi = u64::from(read_u32_ne(payload, 48)?);
     let cookie = (cookie_hi << 32) | cookie_lo;
@@ -569,13 +570,18 @@ fn parse_inet_diag_entry(
         return Ok(None);
     };
 
+    let local = match local_ip {
+        IpAddr::V4(_) => SocketAddr::new(local_ip, sport),
+        IpAddr::V6(v6) => SocketAddr::V6(SocketAddrV6::new(v6, sport, 0, idiag_if)),
+    };
+
     Ok(Some(SocketStat {
         cookie,
         inode,
         uid,
         family,
         state,
-        local: SocketAddr::new(local_ip, sport),
+        local,
         remote: SocketAddr::new(remote_ip, dport),
         bytes_sent_acked,
         bytes_received,

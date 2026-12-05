@@ -22,7 +22,7 @@ use crate::per_app::AppDelta;
 /// Interval between periodic SQLite flushes.
 pub const FLUSH_INTERVAL: Duration = Duration::from_secs(10);
 const DAILY_PRUNE_INTERVAL: Duration = Duration::from_secs(86_400);
-const CURRENT_SCHEMA_VERSION: u32 = 2;
+const CURRENT_SCHEMA_VERSION: u32 = 3;
 const SECONDS_PER_HOUR: i64 = 3_600;
 const SECONDS_PER_DAY: i64 = 86_400;
 const SQLITE_MAGIC_HEADER: &[u8; 16] = b"SQLite format 3\0";
@@ -123,7 +123,7 @@ impl UsageStorage {
     pub fn flush_all(
         &self,
         iface_buckets: &HashMap<(i64, String), (u64, u64)>,
-        app_buckets: &HashMap<(i64, String), (u64, u64)>,
+        app_buckets: &HashMap<(i64, String, String), (u64, u64)>,
         app_meta: &HashMap<String, PendingAppMeta>,
     ) -> anyhow::Result<()> {
         if iface_buckets.is_empty() && app_buckets.is_empty() && app_meta.is_empty() {
@@ -187,23 +187,25 @@ impl UsageStorage {
         if !app_buckets.is_empty() {
             let mut stmt = tx
                 .prepare_cached(
-                    "INSERT INTO app_usage_hourly (bucket_start, app_id, rx_bytes, tx_bytes)
-                     VALUES (?1, ?2, ?3, ?4)
-                     ON CONFLICT(bucket_start, app_id) DO UPDATE SET
+                    "INSERT INTO app_usage_iface_hourly (bucket_start, app_id, interface, rx_bytes, tx_bytes)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(bucket_start, app_id, interface) DO UPDATE SET
                        rx_bytes = rx_bytes + excluded.rx_bytes,
                        tx_bytes = tx_bytes + excluded.tx_bytes",
                 )
-                .context("prepare app_usage_hourly upsert")?;
+                .context("prepare app_usage_iface_hourly upsert")?;
 
-            for ((bucket_start, app_id), &(rx, tx_bytes)) in app_buckets {
+            for ((bucket_start, app_id, interface), &(rx, tx_bytes)) in app_buckets {
                 if rx == 0 && tx_bytes == 0 {
                     continue;
                 }
                 let rx_i64 = u64_to_i64_saturated(rx);
                 let tx_i64 = u64_to_i64_saturated(tx_bytes);
-                stmt.execute(params![bucket_start, app_id, rx_i64, tx_i64])
+                stmt.execute(params![bucket_start, app_id, interface, rx_i64, tx_i64])
                     .with_context(|| {
-                        format!("upsert app_usage_hourly for bucket={bucket_start} app={app_id}")
+                        format!(
+                            "upsert app_usage_iface_hourly for bucket={bucket_start} app={app_id} interface={interface}"
+                        )
                     })?;
             }
         }
@@ -368,75 +370,135 @@ impl UsageStorage {
             .context("collect usage_by_interface rows")
     }
 
-    /// Returns top applications by combined persisted bytes within `[from_ms, to_ms]`.
-    pub fn top_apps(&self, from_ms: i64, to_ms: i64, limit: u32) -> anyhow::Result<Vec<AppUsage>> {
+    /// Returns top applications by combined persisted bytes within `[from_ms, to_ms]`,
+    /// optionally scoped to a single `interface` (excluding legacy `"*"` rows when filtered).
+    pub fn top_apps(
+        &self,
+        from_ms: i64,
+        to_ms: i64,
+        limit: u32,
+        interface: Option<&str>,
+    ) -> anyhow::Result<Vec<AppUsage>> {
         if limit == 0 {
             return Ok(Vec::new());
         }
         let (from_secs, to_secs) = ms_range_to_secs(from_ms, to_ms);
+        let iface_filter = normalize_interface_filter(interface);
         let conn = self
             .conn
             .lock()
             .map_err(|_| anyhow::anyhow!("storage mutex poisoned"))?;
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT u.app_id,
-                        COALESCE(a.display_name, u.app_id) AS name,
-                        a.exe_path,
-                        COALESCE(SUM(u.rx_bytes), 0) AS total_rx,
-                        COALESCE(SUM(u.tx_bytes), 0) AS total_tx,
-                        a.first_seen,
-                        a.last_seen
-                 FROM app_usage_hourly u
-                 LEFT JOIN apps a ON a.app_id = u.app_id
-                 WHERE u.bucket_start >= ?1 AND u.bucket_start <= ?2
-                 GROUP BY u.app_id
-                 ORDER BY (total_rx + total_tx) DESC, u.app_id ASC
-                 LIMIT ?3",
-            )
-            .context("prepare top_apps")?;
 
-        let rows = stmt
-            .query_map(params![from_secs, to_secs, i64::from(limit)], |row| {
-                let app_id: String = row.get(0)?;
-                let name: String = row.get(1)?;
-                let exe_path: Option<String> = row.get(2)?;
-                let rx: i64 = row.get(3)?;
-                let tx: i64 = row.get(4)?;
-                let first_seen: Option<i64> = row.get(5)?;
-                let last_seen: Option<i64> = row.get(6)?;
-                Ok(AppUsage {
-                    app_id,
-                    name,
-                    exe_path,
-                    rx_bytes: i64_to_u64(rx),
-                    tx_bytes: i64_to_u64(tx),
-                    first_seen,
-                    last_seen,
-                })
+        let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<AppUsage> {
+            let app_id: String = row.get(0)?;
+            let name: String = row.get(1)?;
+            let exe_path: Option<String> = row.get(2)?;
+            let rx: i64 = row.get(3)?;
+            let tx: i64 = row.get(4)?;
+            let first_seen: Option<i64> = row.get(5)?;
+            let last_seen: Option<i64> = row.get(6)?;
+            Ok(AppUsage {
+                app_id,
+                name,
+                exe_path,
+                rx_bytes: i64_to_u64(rx),
+                tx_bytes: i64_to_u64(tx),
+                first_seen,
+                last_seen,
             })
-            .context("execute top_apps")?;
+        };
 
-        rows.collect::<Result<Vec<_>, _>>()
-            .context("collect top_apps rows")
+        if let Some(iface) = iface_filter {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT u.app_id,
+                            COALESCE(a.display_name, u.app_id) AS name,
+                            a.exe_path,
+                            COALESCE(SUM(u.rx_bytes), 0) AS total_rx,
+                            COALESCE(SUM(u.tx_bytes), 0) AS total_tx,
+                            a.first_seen,
+                            a.last_seen
+                     FROM app_usage_iface_hourly u
+                     LEFT JOIN apps a ON a.app_id = u.app_id
+                     WHERE u.bucket_start >= ?1
+                       AND u.bucket_start <= ?2
+                       AND u.interface = ?3
+                       AND u.interface != '*'
+                     GROUP BY u.app_id
+                     ORDER BY (total_rx + total_tx) DESC, u.app_id ASC
+                     LIMIT ?4",
+                )
+                .context("prepare filtered top_apps")?;
+            let rows = stmt
+                .query_map(
+                    params![from_secs, to_secs, iface, i64::from(limit)],
+                    map_row,
+                )
+                .context("execute filtered top_apps")?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .context("collect filtered top_apps rows")
+        } else {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT u.app_id,
+                            COALESCE(a.display_name, u.app_id) AS name,
+                            a.exe_path,
+                            COALESCE(SUM(u.rx_bytes), 0) AS total_rx,
+                            COALESCE(SUM(u.tx_bytes), 0) AS total_tx,
+                            a.first_seen,
+                            a.last_seen
+                     FROM app_usage_iface_hourly u
+                     LEFT JOIN apps a ON a.app_id = u.app_id
+                     WHERE u.bucket_start >= ?1 AND u.bucket_start <= ?2
+                     GROUP BY u.app_id
+                     ORDER BY (total_rx + total_tx) DESC, u.app_id ASC
+                     LIMIT ?3",
+                )
+                .context("prepare top_apps")?;
+            let rows = stmt
+                .query_map(params![from_secs, to_secs, i64::from(limit)], map_row)
+                .context("execute top_apps")?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .context("collect top_apps rows")
+        }
     }
 
-    /// Returns total persisted per-app receive and transmit bytes across all apps within `[from_ms, to_ms]`.
-    pub fn apps_range_total(&self, from_ms: i64, to_ms: i64) -> anyhow::Result<TotalUsage> {
+    /// Returns total persisted per-app receive and transmit bytes across all apps within `[from_ms, to_ms]`,
+    /// optionally scoped to `interface` (excluding legacy `"*"` rows when filtered).
+    pub fn apps_range_total(
+        &self,
+        from_ms: i64,
+        to_ms: i64,
+        interface: Option<&str>,
+    ) -> anyhow::Result<TotalUsage> {
         let (from_secs, to_secs) = ms_range_to_secs(from_ms, to_ms);
+        let iface_filter = normalize_interface_filter(interface);
         let conn = self
             .conn
             .lock()
             .map_err(|_| anyhow::anyhow!("storage mutex poisoned"))?;
-        let (rx, tx): (i64, i64) = conn
-            .query_row(
+        let (rx, tx): (i64, i64) = if let Some(iface) = iface_filter {
+            conn.query_row(
                 "SELECT COALESCE(SUM(rx_bytes), 0), COALESCE(SUM(tx_bytes), 0)
-                 FROM app_usage_hourly
+                 FROM app_usage_iface_hourly
+                 WHERE bucket_start >= ?1
+                   AND bucket_start <= ?2
+                   AND interface = ?3
+                   AND interface != '*'",
+                params![from_secs, to_secs, iface],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .context("query filtered apps_range_total")?
+        } else {
+            conn.query_row(
+                "SELECT COALESCE(SUM(rx_bytes), 0), COALESCE(SUM(tx_bytes), 0)
+                 FROM app_usage_iface_hourly
                  WHERE bucket_start >= ?1 AND bucket_start <= ?2",
                 params![from_secs, to_secs],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
-            .context("query apps_range_total")?;
+            .context("query apps_range_total")?
+        };
 
         Ok(TotalUsage {
             rx_bytes: i64_to_u64(rx),
@@ -444,7 +506,8 @@ impl UsageStorage {
         })
     }
 
-    /// Returns persisted usage for `app_id` grouped by local calendar day (`YYYY-MM-DD`) within `[from_ms, to_ms]`.
+    /// Returns persisted usage for `app_id` grouped by local calendar day (`YYYY-MM-DD`) within `[from_ms, to_ms]`,
+    /// optionally scoped to `interface` (excluding legacy `"*"` rows when filtered).
     ///
     /// Uses the same fixed `tz_offset_minutes` convention and DST caveat as [`Self::usage_by_day`].
     pub fn app_usage_by_day(
@@ -453,58 +516,103 @@ impl UsageStorage {
         from_ms: i64,
         to_ms: i64,
         tz_offset_minutes: i32,
+        interface: Option<&str>,
     ) -> anyhow::Result<Vec<DayUsage>> {
         let offset_secs = i64::from(tz_offset_minutes) * 60;
         let (from_secs, to_secs) = ms_range_to_secs(from_ms, to_ms);
+        let iface_filter = normalize_interface_filter(interface);
 
         let conn = self
             .conn
             .lock()
             .map_err(|_| anyhow::anyhow!("storage mutex poisoned"))?;
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT strftime('%Y-%m-%d', bucket_start + ?1, 'unixepoch') AS local_day,
-                        COALESCE(SUM(rx_bytes), 0),
-                        COALESCE(SUM(tx_bytes), 0)
-                 FROM app_usage_hourly
-                 WHERE app_id = ?2 AND bucket_start >= ?3 AND bucket_start <= ?4
-                 GROUP BY local_day
-                 ORDER BY local_day ASC",
-            )
-            .context("prepare app_usage_by_day")?;
 
-        let rows = stmt
-            .query_map(params![offset_secs, app_id, from_secs, to_secs], |row| {
-                let date: String = row.get(0)?;
-                let rx: i64 = row.get(1)?;
-                let tx: i64 = row.get(2)?;
-                Ok(DayUsage {
-                    date,
-                    rx_bytes: i64_to_u64(rx),
-                    tx_bytes: i64_to_u64(tx),
-                })
+        let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<DayUsage> {
+            let date: String = row.get(0)?;
+            let rx: i64 = row.get(1)?;
+            let tx: i64 = row.get(2)?;
+            Ok(DayUsage {
+                date,
+                rx_bytes: i64_to_u64(rx),
+                tx_bytes: i64_to_u64(tx),
             })
-            .context("execute app_usage_by_day")?;
+        };
 
-        rows.collect::<Result<Vec<_>, _>>()
-            .context("collect app_usage_by_day rows")
+        if let Some(iface) = iface_filter {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT strftime('%Y-%m-%d', bucket_start + ?1, 'unixepoch') AS local_day,
+                            COALESCE(SUM(rx_bytes), 0),
+                            COALESCE(SUM(tx_bytes), 0)
+                     FROM app_usage_iface_hourly
+                     WHERE app_id = ?2
+                       AND bucket_start >= ?3
+                       AND bucket_start <= ?4
+                       AND interface = ?5
+                       AND interface != '*'
+                     GROUP BY local_day
+                     ORDER BY local_day ASC",
+                )
+                .context("prepare filtered app_usage_by_day")?;
+            let rows = stmt
+                .query_map(
+                    params![offset_secs, app_id, from_secs, to_secs, iface],
+                    map_row,
+                )
+                .context("execute filtered app_usage_by_day")?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .context("collect filtered app_usage_by_day rows")
+        } else {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT strftime('%Y-%m-%d', bucket_start + ?1, 'unixepoch') AS local_day,
+                            COALESCE(SUM(rx_bytes), 0),
+                            COALESCE(SUM(tx_bytes), 0)
+                     FROM app_usage_iface_hourly
+                     WHERE app_id = ?2 AND bucket_start >= ?3 AND bucket_start <= ?4
+                     GROUP BY local_day
+                     ORDER BY local_day ASC",
+                )
+                .context("prepare app_usage_by_day")?;
+            let rows = stmt
+                .query_map(params![offset_secs, app_id, from_secs, to_secs], map_row)
+                .context("execute app_usage_by_day")?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .context("collect app_usage_by_day rows")
+        }
     }
 
-    /// Returns all-time persisted receive and transmit byte totals for `app_id`.
-    pub fn app_total_usage(&self, app_id: &str) -> anyhow::Result<TotalUsage> {
+    /// Returns all-time persisted receive and transmit byte totals for `app_id`,
+    /// optionally scoped to `interface` (excluding legacy `"*"` rows when filtered).
+    pub fn app_total_usage(
+        &self,
+        app_id: &str,
+        interface: Option<&str>,
+    ) -> anyhow::Result<TotalUsage> {
+        let iface_filter = normalize_interface_filter(interface);
         let conn = self
             .conn
             .lock()
             .map_err(|_| anyhow::anyhow!("storage mutex poisoned"))?;
-        let (rx, tx): (i64, i64) = conn
-            .query_row(
+        let (rx, tx): (i64, i64) = if let Some(iface) = iface_filter {
+            conn.query_row(
                 "SELECT COALESCE(SUM(rx_bytes), 0), COALESCE(SUM(tx_bytes), 0)
-                 FROM app_usage_hourly
+                 FROM app_usage_iface_hourly
+                 WHERE app_id = ?1 AND interface = ?2 AND interface != '*'",
+                params![app_id, iface],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .context("query filtered app_total_usage")?
+        } else {
+            conn.query_row(
+                "SELECT COALESCE(SUM(rx_bytes), 0), COALESCE(SUM(tx_bytes), 0)
+                 FROM app_usage_iface_hourly
                  WHERE app_id = ?1",
                 params![app_id],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
-            .context("query app_total_usage")?;
+            .context("query app_total_usage")?
+        };
 
         Ok(TotalUsage {
             rx_bytes: i64_to_u64(rx),
@@ -514,18 +622,29 @@ impl UsageStorage {
 
     /// Exports all stored interface hourly rows as CSV or pretty-printed JSON.
     pub fn export_usage(&self, format: ExportFormat) -> anyhow::Result<String> {
-        self.export_usage_with_scope(format, ExportScope::Interfaces)
+        self.export_usage_with_options(format, ExportScope::Interfaces, None)
     }
 
-    /// Exports stored hourly rows for the requested `scope` as CSV or pretty-printed JSON.
+    /// Exports stored hourly rows for `scope` as CSV or pretty-printed JSON.
     pub fn export_usage_with_scope(
         &self,
         format: ExportFormat,
         scope: ExportScope,
     ) -> anyhow::Result<String> {
+        self.export_usage_with_options(format, scope, None)
+    }
+
+    /// Exports stored hourly rows for `scope` and optional `interface` filter as CSV or JSON.
+    pub fn export_usage_with_options(
+        &self,
+        format: ExportFormat,
+        scope: ExportScope,
+        interface: Option<&str>,
+    ) -> anyhow::Result<String> {
+        let iface_filter = normalize_interface_filter(interface);
         match scope {
             ExportScope::Interfaces => {
-                let rows = self.all_hourly_rows()?;
+                let rows = self.all_hourly_rows(iface_filter)?;
                 match format {
                     ExportFormat::Csv => {
                         let mut out = String::from("bucket_start,interface,rx_bytes,tx_bytes\n");
@@ -544,20 +663,22 @@ impl UsageStorage {
                 }
             }
             ExportScope::Apps => {
-                let rows = self.all_app_hourly_rows()?;
+                let rows = self.all_app_hourly_rows(iface_filter)?;
                 match format {
                     ExportFormat::Csv => {
                         let mut out = String::from(
-                            "bucket_start,app_id,display_name,exe_path,rx_bytes,tx_bytes\n",
+                            "bucket_start,app_id,interface,display_name,exe_path,rx_bytes,tx_bytes\n",
                         );
                         for row in rows {
                             let app_id = csv_escape(&row.app_id);
+                            let iface = csv_escape(&row.interface);
                             let name = csv_escape(&row.name);
                             let exe_path = csv_escape(row.exe_path.as_deref().unwrap_or(""));
                             out.push_str(&format!(
-                                "{},{},{},{},{},{}\n",
+                                "{},{},{},{},{},{},{}\n",
                                 row.bucket_start,
                                 app_id,
+                                iface,
                                 name,
                                 exe_path,
                                 row.rx_bytes,
@@ -600,14 +721,14 @@ impl UsageStorage {
             .context("prune old usage_hourly rows")?;
         let app_deleted = tx
             .execute(
-                "DELETE FROM app_usage_hourly WHERE bucket_start < ?1",
+                "DELETE FROM app_usage_iface_hourly WHERE bucket_start < ?1",
                 params![cutoff],
             )
-            .context("prune old app_usage_hourly rows")?;
+            .context("prune old app_usage_iface_hourly rows")?;
         tx.execute(
             "DELETE FROM apps
              WHERE NOT EXISTS (
-                 SELECT 1 FROM app_usage_hourly u WHERE u.app_id = apps.app_id
+                 SELECT 1 FROM app_usage_iface_hourly u WHERE u.app_id = apps.app_id
              )",
             [],
         )
@@ -627,8 +748,8 @@ impl UsageStorage {
             .context("begin clear_usage transaction")?;
         tx.execute("DELETE FROM usage_hourly", [])
             .context("clear usage_hourly table")?;
-        tx.execute("DELETE FROM app_usage_hourly", [])
-            .context("clear app_usage_hourly table")?;
+        tx.execute("DELETE FROM app_usage_iface_hourly", [])
+            .context("clear app_usage_iface_hourly table")?;
         tx.execute("DELETE FROM apps", [])
             .context("clear apps table")?;
         tx.commit().context("commit clear_usage transaction")?;
@@ -655,7 +776,7 @@ impl UsageStorage {
 
         let usage_hourly = query_table_count(&conn, "usage_hourly")?;
         let apps = query_table_count(&conn, "apps")?;
-        let app_usage_hourly = query_table_count(&conn, "app_usage_hourly")?;
+        let app_usage_iface_hourly = query_table_count(&conn, "app_usage_iface_hourly")?;
         let meta = query_table_count(&conn, "meta")?;
 
         let (oldest_sec, newest_sec): (Option<i64>, Option<i64>) = conn
@@ -664,7 +785,7 @@ impl UsageStorage {
                  FROM (
                      SELECT bucket_start FROM usage_hourly
                      UNION ALL
-                     SELECT bucket_start FROM app_usage_hourly
+                     SELECT bucket_start FROM app_usage_iface_hourly
                  )",
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?)),
@@ -680,7 +801,7 @@ impl UsageStorage {
             row_counts: DbTableCounts {
                 usage_hourly,
                 apps,
-                app_usage_hourly,
+                app_usage_iface_hourly,
                 meta,
             },
             oldest_bucket_ms: oldest_sec.map(|s| s.saturating_mul(1_000)),
@@ -831,78 +952,125 @@ impl UsageStorage {
         })
     }
 
-    fn all_app_hourly_rows(&self) -> anyhow::Result<Vec<AppHourlyUsageRow>> {
+    fn all_app_hourly_rows(
+        &self,
+        interface: Option<&str>,
+    ) -> anyhow::Result<Vec<AppHourlyUsageRow>> {
         let conn = self
             .conn
             .lock()
             .map_err(|_| anyhow::anyhow!("storage mutex poisoned"))?;
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT u.bucket_start,
-                        u.app_id,
-                        COALESCE(a.display_name, u.app_id) AS name,
-                        a.exe_path,
-                        u.rx_bytes,
-                        u.tx_bytes
-                 FROM app_usage_hourly u
-                 LEFT JOIN apps a ON a.app_id = u.app_id
-                 ORDER BY u.bucket_start ASC, u.app_id ASC",
-            )
-            .context("prepare all_app_hourly_rows")?;
 
-        let rows = stmt
-            .query_map([], |row| {
-                let bucket_start: i64 = row.get(0)?;
-                let app_id: String = row.get(1)?;
-                let name: String = row.get(2)?;
-                let exe_path: Option<String> = row.get(3)?;
-                let rx: i64 = row.get(4)?;
-                let tx: i64 = row.get(5)?;
-                Ok(AppHourlyUsageRow {
-                    bucket_start,
-                    app_id,
-                    name,
-                    exe_path,
-                    rx_bytes: i64_to_u64(rx),
-                    tx_bytes: i64_to_u64(tx),
-                })
+        let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<AppHourlyUsageRow> {
+            let bucket_start: i64 = row.get(0)?;
+            let app_id: String = row.get(1)?;
+            let interface: String = row.get(2)?;
+            let name: String = row.get(3)?;
+            let exe_path: Option<String> = row.get(4)?;
+            let rx: i64 = row.get(5)?;
+            let tx: i64 = row.get(6)?;
+            Ok(AppHourlyUsageRow {
+                bucket_start,
+                app_id,
+                interface,
+                name,
+                exe_path,
+                rx_bytes: i64_to_u64(rx),
+                tx_bytes: i64_to_u64(tx),
             })
-            .context("execute all_app_hourly_rows")?;
+        };
 
-        rows.collect::<Result<Vec<_>, _>>()
-            .context("collect all_app_hourly_rows")
+        if let Some(iface) = interface {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT u.bucket_start,
+                            u.app_id,
+                            u.interface,
+                            COALESCE(a.display_name, u.app_id) AS name,
+                            a.exe_path,
+                            u.rx_bytes,
+                            u.tx_bytes
+                     FROM app_usage_iface_hourly u
+                     LEFT JOIN apps a ON a.app_id = u.app_id
+                     WHERE u.interface = ?1 AND u.interface != '*'
+                     ORDER BY u.bucket_start ASC, u.app_id ASC, u.interface ASC",
+                )
+                .context("prepare filtered all_app_hourly_rows")?;
+            let rows = stmt
+                .query_map(params![iface], map_row)
+                .context("execute filtered all_app_hourly_rows")?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .context("collect filtered all_app_hourly_rows")
+        } else {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT u.bucket_start,
+                            u.app_id,
+                            u.interface,
+                            COALESCE(a.display_name, u.app_id) AS name,
+                            a.exe_path,
+                            u.rx_bytes,
+                            u.tx_bytes
+                     FROM app_usage_iface_hourly u
+                     LEFT JOIN apps a ON a.app_id = u.app_id
+                     ORDER BY u.bucket_start ASC, u.app_id ASC, u.interface ASC",
+                )
+                .context("prepare all_app_hourly_rows")?;
+            let rows = stmt
+                .query_map([], map_row)
+                .context("execute all_app_hourly_rows")?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .context("collect all_app_hourly_rows")
+        }
     }
 
-    fn all_hourly_rows(&self) -> anyhow::Result<Vec<HourlyUsageRow>> {
+    fn all_hourly_rows(&self, interface: Option<&str>) -> anyhow::Result<Vec<HourlyUsageRow>> {
         let conn = self
             .conn
             .lock()
             .map_err(|_| anyhow::anyhow!("storage mutex poisoned"))?;
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT bucket_start, interface, rx_bytes, tx_bytes
-                 FROM usage_hourly
-                 ORDER BY bucket_start ASC, interface ASC",
-            )
-            .context("prepare all_hourly_rows")?;
 
-        let rows = stmt
-            .query_map([], |row| {
-                let bucket_start: i64 = row.get(0)?;
-                let interface: String = row.get(1)?;
-                let rx: i64 = row.get(2)?;
-                let tx: i64 = row.get(3)?;
-                Ok(HourlyUsageRow {
-                    bucket_start,
-                    interface,
-                    rx_bytes: i64_to_u64(rx),
-                    tx_bytes: i64_to_u64(tx),
-                })
+        let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<HourlyUsageRow> {
+            let bucket_start: i64 = row.get(0)?;
+            let interface: String = row.get(1)?;
+            let rx: i64 = row.get(2)?;
+            let tx: i64 = row.get(3)?;
+            Ok(HourlyUsageRow {
+                bucket_start,
+                interface,
+                rx_bytes: i64_to_u64(rx),
+                tx_bytes: i64_to_u64(tx),
             })
-            .context("execute all_hourly_rows")?;
+        };
 
-        rows.collect::<Result<Vec<_>, _>>()
-            .context("collect all_hourly_rows")
+        if let Some(iface) = interface {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT bucket_start, interface, rx_bytes, tx_bytes
+                     FROM usage_hourly
+                     WHERE interface = ?1
+                     ORDER BY bucket_start ASC, interface ASC",
+                )
+                .context("prepare filtered all_hourly_rows")?;
+            let rows = stmt
+                .query_map(params![iface], map_row)
+                .context("execute filtered all_hourly_rows")?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .context("collect filtered all_hourly_rows")
+        } else {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT bucket_start, interface, rx_bytes, tx_bytes
+                     FROM usage_hourly
+                     ORDER BY bucket_start ASC, interface ASC",
+                )
+                .context("prepare all_hourly_rows")?;
+            let rows = stmt
+                .query_map([], map_row)
+                .context("execute all_hourly_rows")?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .context("collect all_hourly_rows")
+        }
     }
 }
 
@@ -1098,7 +1266,7 @@ impl Drop for StorageWriter {
 #[derive(Default)]
 struct PendingDeltas {
     ifaces: HashMap<(i64, String), (u64, u64)>,
-    app_buckets: HashMap<(i64, String), (u64, u64)>,
+    app_buckets: HashMap<(i64, String, String), (u64, u64)>,
     app_meta: HashMap<String, PendingAppMeta>,
 }
 
@@ -1136,7 +1304,7 @@ impl PendingDeltas {
             }
             let entry = self
                 .app_buckets
-                .entry((bucket_start, delta.app_id.clone()))
+                .entry((bucket_start, delta.app_id.clone(), delta.interface))
                 .or_insert((0, 0));
             entry.0 = entry.0.saturating_add(delta.rx_delta);
             entry.1 = entry.1.saturating_add(delta.tx_delta);
@@ -1378,11 +1546,57 @@ fn migrate(conn: &mut Connection) -> anyhow::Result<()> {
         )
         .context("create v2 per-app tables")?;
         tx.execute(
-            "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?1)",
-            params![CURRENT_SCHEMA_VERSION.to_string()],
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '2')",
+            [],
         )
         .context("write schema_version v2")?;
         tx.commit().context("commit v2 schema migration")?;
+    }
+
+    if current_version < 3 {
+        let tx = conn.transaction().context("begin v3 schema migration")?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS app_usage_iface_hourly (
+                 bucket_start INTEGER NOT NULL,
+                 app_id       TEXT    NOT NULL,
+                 interface    TEXT    NOT NULL,
+                 rx_bytes     INTEGER NOT NULL,
+                 tx_bytes     INTEGER NOT NULL,
+                 PRIMARY KEY (bucket_start, app_id, interface)
+             );
+             CREATE INDEX IF NOT EXISTS idx_app_usage_iface_hourly_app_bucket
+                 ON app_usage_iface_hourly(app_id, bucket_start);
+             CREATE INDEX IF NOT EXISTS idx_app_usage_iface_hourly_iface_bucket
+                 ON app_usage_iface_hourly(interface, bucket_start);",
+        )
+        .context("create v3 interface-aware per-app table")?;
+
+        let legacy_exists: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'app_usage_hourly')",
+                [],
+                |row| row.get(0),
+            )
+            .context("check legacy app_usage_hourly table")?;
+
+        if legacy_exists {
+            tx.execute(
+                "INSERT OR IGNORE INTO app_usage_iface_hourly (bucket_start, app_id, interface, rx_bytes, tx_bytes)
+                 SELECT bucket_start, app_id, '*', rx_bytes, tx_bytes
+                 FROM app_usage_hourly",
+                [],
+            )
+            .context("copy legacy app_usage_hourly rows with interface='*'")?;
+            tx.execute("DROP TABLE app_usage_hourly", [])
+                .context("drop migrated legacy app_usage_hourly table")?;
+        }
+
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?1)",
+            params![CURRENT_SCHEMA_VERSION.to_string()],
+        )
+        .context("write schema_version v3")?;
+        tx.commit().context("commit v3 schema migration")?;
     }
 
     Ok(())
@@ -1525,10 +1739,8 @@ pub fn validate_backup_file(src_path: &Path) -> anyhow::Result<u32> {
     )?;
 
     if schema_version >= 2 {
-        for required in ["apps", "app_usage_hourly"] {
-            if !tables.contains(required) {
-                anyhow::bail!("Backup database is missing required table \"{required}\"");
-            }
+        if !tables.contains("apps") {
+            anyhow::bail!("Backup database is missing required table \"apps\"");
         }
         verify_table_columns(
             &conn,
@@ -1541,11 +1753,34 @@ pub fn validate_backup_file(src_path: &Path) -> anyhow::Result<u32> {
                 "last_seen",
             ],
         )?;
-        verify_table_columns(
-            &conn,
-            "app_usage_hourly",
-            &["bucket_start", "app_id", "rx_bytes", "tx_bytes"],
-        )?;
+
+        if schema_version == 2 {
+            if !tables.contains("app_usage_hourly") {
+                anyhow::bail!("Backup database is missing required table \"app_usage_hourly\"");
+            }
+            verify_table_columns(
+                &conn,
+                "app_usage_hourly",
+                &["bucket_start", "app_id", "rx_bytes", "tx_bytes"],
+            )?;
+        } else {
+            if !tables.contains("app_usage_iface_hourly") {
+                anyhow::bail!(
+                    "Backup database is missing required table \"app_usage_iface_hourly\""
+                );
+            }
+            verify_table_columns(
+                &conn,
+                "app_usage_iface_hourly",
+                &[
+                    "bucket_start",
+                    "app_id",
+                    "interface",
+                    "rx_bytes",
+                    "tx_bytes",
+                ],
+            )?;
+        }
     }
 
     Ok(schema_version)
@@ -1700,6 +1935,17 @@ fn i64_to_u64(v: i64) -> u64 {
     u64::try_from(v.max(0)).unwrap_or(0)
 }
 
+fn normalize_interface_filter(interface: Option<&str>) -> Option<&str> {
+    interface.and_then(|s| {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        }
+    })
+}
+
 fn csv_escape(field: &str) -> String {
     if field.contains([',', '"', '\n', '\r']) {
         format!("\"{}\"", field.replace('"', "\"\""))
@@ -1776,7 +2022,7 @@ mod tests {
             .flush_buckets(&bucket(3_600, "eth0", 800, 700))
             .expect("second flush");
 
-        let rows = storage.all_hourly_rows().expect("read rows");
+        let rows = storage.all_hourly_rows(None).expect("read rows");
         assert_eq!(
             rows,
             vec![HourlyUsageRow {
@@ -1813,7 +2059,7 @@ mod tests {
         );
         writer.flush().expect("flush");
 
-        let rows = storage.all_hourly_rows().expect("read rows");
+        let rows = storage.all_hourly_rows(None).expect("read rows");
         assert_eq!(
             rows,
             vec![
@@ -2125,6 +2371,7 @@ mod tests {
             3_590,
             vec![AppDelta {
                 app_id: "/usr/bin/curl".to_string(),
+                interface: "eth0".to_string(),
                 name: "curl".to_string(),
                 exe_path: Some("/usr/bin/curl".to_string()),
                 rx_delta: 1_000,
@@ -2135,6 +2382,7 @@ mod tests {
             3_595,
             vec![AppDelta {
                 app_id: "/usr/bin/curl".to_string(),
+                interface: "eth0".to_string(),
                 name: "curl".to_string(),
                 exe_path: Some("/usr/bin/curl".to_string()),
                 rx_delta: 500,
@@ -2145,6 +2393,7 @@ mod tests {
             3_610,
             vec![AppDelta {
                 app_id: "/usr/bin/curl".to_string(),
+                interface: "wlan0".to_string(),
                 name: "curl".to_string(),
                 exe_path: Some("/usr/bin/curl".to_string()),
                 rx_delta: 2_000,
@@ -2154,14 +2403,16 @@ mod tests {
         writer.flush().expect("flush app batches");
 
         assert_eq!(
-            storage.app_total_usage("/usr/bin/curl").expect("app total"),
+            storage
+                .app_total_usage("/usr/bin/curl", None)
+                .expect("app total"),
             TotalUsage {
                 rx_bytes: 3_500,
                 tx_bytes: 700,
             }
         );
 
-        let rows = storage.all_app_hourly_rows().expect("app hourly rows");
+        let rows = storage.all_app_hourly_rows(None).expect("app hourly rows");
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].bucket_start, 0);
         assert_eq!(rows[0].rx_bytes, 1_500);
@@ -2219,10 +2470,10 @@ mod tests {
                     |r| r.get(0),
                 )
                 .expect("schema_version");
-            assert_eq!(version, "2");
+            assert_eq!(version, CURRENT_SCHEMA_VERSION.to_string());
             let idx_exists: i64 = conn
                 .query_row(
-                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_app_usage_hourly_app_bucket'",
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_app_usage_iface_hourly_app_bucket'",
                     [],
                     |r| r.get(0),
                 )
@@ -2255,6 +2506,7 @@ mod tests {
             vec![
                 AppDelta {
                     app_id: "/usr/bin/curl".to_string(),
+                    interface: "eth0".to_string(),
                     name: "curl-old".to_string(),
                     exe_path: Some("/usr/bin/curl".to_string()),
                     rx_delta: 2_000,
@@ -2262,6 +2514,7 @@ mod tests {
                 },
                 AppDelta {
                     app_id: "/usr/bin/git".to_string(),
+                    interface: "wlan0".to_string(),
                     name: "git".to_string(),
                     exe_path: Some("/usr/bin/git".to_string()),
                     rx_delta: 4_000,
@@ -2269,6 +2522,7 @@ mod tests {
                 },
                 AppDelta {
                     app_id: "/usr/bin/ssh".to_string(),
+                    interface: "eth0".to_string(),
                     name: "ssh".to_string(),
                     exe_path: Some("/usr/bin/ssh".to_string()),
                     rx_delta: 300,
@@ -2283,6 +2537,7 @@ mod tests {
             7_200,
             vec![AppDelta {
                 app_id: "/usr/bin/curl".to_string(),
+                interface: "wlan0".to_string(),
                 name: "curl".to_string(),
                 exe_path: Some("/usr/bin/curl".to_string()),
                 rx_delta: 4_000,
@@ -2291,7 +2546,9 @@ mod tests {
         );
         writer.flush().expect("second flush");
 
-        let top_two = storage.top_apps(0, 10_000_000, 2).expect("top 2 apps");
+        let top_two = storage
+            .top_apps(0, 10_000_000, 2, None)
+            .expect("top 2 apps");
         assert_eq!(
             top_two,
             vec![
@@ -2318,11 +2575,28 @@ mod tests {
 
         assert_eq!(
             storage
-                .apps_range_total(0, 10_000_000)
+                .apps_range_total(0, 10_000_000, None)
                 .expect("apps range total"),
             TotalUsage {
                 rx_bytes: 10_300,
                 tx_bytes: 2_200,
+            }
+        );
+
+        // Filtered by eth0 returns only curl (2000/500) + ssh (300/200)
+        let top_eth = storage
+            .top_apps(0, 10_000_000, 10, Some("eth0"))
+            .expect("top eth0");
+        assert_eq!(top_eth.len(), 2);
+        assert_eq!(top_eth[0].app_id, "/usr/bin/curl");
+        assert_eq!(top_eth[0].rx_bytes, 2_000);
+        assert_eq!(
+            storage
+                .apps_range_total(0, 10_000_000, Some("eth0"))
+                .expect("eth0 range total"),
+            TotalUsage {
+                rx_bytes: 2_300,
+                tx_bytes: 700,
             }
         );
     }
@@ -2340,6 +2614,7 @@ mod tests {
             utc_secs,
             vec![AppDelta {
                 app_id: "/usr/bin/curl".to_string(),
+                interface: "eth0".to_string(),
                 name: "curl".to_string(),
                 exe_path: Some("/usr/bin/curl".to_string()),
                 rx_delta: 9_000,
@@ -2350,7 +2625,7 @@ mod tests {
 
         // +05:30 -> 2026-01-16 01:30
         let ist = storage
-            .app_usage_by_day("/usr/bin/curl", 0, (utc_secs + 86_400) * 1_000, 330)
+            .app_usage_by_day("/usr/bin/curl", 0, (utc_secs + 86_400) * 1_000, 330, None)
             .expect("ist");
         assert_eq!(
             ist,
@@ -2363,7 +2638,7 @@ mod tests {
 
         // -08:00 -> 2026-01-15 12:00
         let pst = storage
-            .app_usage_by_day("/usr/bin/curl", 0, (utc_secs + 86_400) * 1_000, -480)
+            .app_usage_by_day("/usr/bin/curl", 0, (utc_secs + 86_400) * 1_000, -480, None)
             .expect("pst");
         assert_eq!(
             pst,
@@ -2394,6 +2669,7 @@ mod tests {
             7_200,
             vec![AppDelta {
                 app_id: "/usr/bin/curl".to_string(),
+                interface: "eth0".to_string(),
                 name: "curl".to_string(),
                 exe_path: Some("/usr/bin/curl".to_string()),
                 rx_delta: 4_500,
@@ -2411,7 +2687,9 @@ mod tests {
             }
         );
         assert_eq!(
-            storage.app_total_usage("/usr/bin/curl").expect("app total"),
+            storage
+                .app_total_usage("/usr/bin/curl", None)
+                .expect("app total"),
             TotalUsage {
                 rx_bytes: 4_500,
                 tx_bytes: 900,
@@ -2431,6 +2709,7 @@ mod tests {
             1_000 * SECONDS_PER_DAY,
             vec![AppDelta {
                 app_id: "/usr/bin/zero".to_string(),
+                interface: "eth0".to_string(),
                 name: "zero".to_string(),
                 exe_path: Some("/usr/bin/zero".to_string()),
                 rx_delta: 0,
@@ -2442,6 +2721,7 @@ mod tests {
             1_000 * SECONDS_PER_DAY,
             vec![AppDelta {
                 app_id: "/usr/bin/old".to_string(),
+                interface: "eth0".to_string(),
                 name: "old".to_string(),
                 exe_path: Some("/usr/bin/old".to_string()),
                 rx_delta: 500,
@@ -2453,6 +2733,7 @@ mod tests {
             1_010 * SECONDS_PER_DAY,
             vec![AppDelta {
                 app_id: "/usr/bin/new".to_string(),
+                interface: "wlan0".to_string(),
                 name: "new".to_string(),
                 exe_path: Some("/usr/bin/new".to_string()),
                 rx_delta: 1_000,
@@ -2476,15 +2757,23 @@ mod tests {
         let apps_csv = storage
             .export_usage_with_scope(ExportFormat::Csv, ExportScope::Apps)
             .expect("apps csv");
-        assert!(
-            apps_csv.starts_with("bucket_start,app_id,display_name,exe_path,rx_bytes,tx_bytes\n")
-        );
+        assert!(apps_csv.starts_with(
+            "bucket_start,app_id,interface,display_name,exe_path,rx_bytes,tx_bytes\n"
+        ));
         assert!(apps_csv.contains("/usr/bin/new"));
 
         let apps_json = storage
             .export_usage_with_scope(ExportFormat::Json, ExportScope::Apps)
             .expect("apps json");
         assert!(apps_json.contains("\"appId\": \"/usr/bin/old\""));
+        assert!(apps_json.contains("\"interface\": \"wlan0\""));
+
+        // Filtered apps CSV only exports wlan0 rows
+        let filtered_csv = storage
+            .export_usage_with_options(ExportFormat::Csv, ExportScope::Apps, Some("wlan0"))
+            .expect("filtered apps csv");
+        assert!(filtered_csv.contains("/usr/bin/new"));
+        assert!(!filtered_csv.contains("/usr/bin/old"));
 
         // Prune > 5 days relative to day 1010 -> removes day 1000 row AND orphaned `/usr/bin/old` from `apps`
         let pruned = storage
@@ -2492,7 +2781,9 @@ mod tests {
             .expect("prune");
         assert_eq!(pruned, 1);
         assert_eq!(
-            storage.app_total_usage("/usr/bin/old").expect("old gone"),
+            storage
+                .app_total_usage("/usr/bin/old", None)
+                .expect("old gone"),
             TotalUsage {
                 rx_bytes: 0,
                 tx_bytes: 0,
@@ -2512,11 +2803,11 @@ mod tests {
         assert_eq!(remaining_apps, vec!["/usr/bin/new".to_string()]);
         drop(conn);
 
-        // Reset clears usage_hourly, app_usage_hourly, and apps
+        // Reset clears usage_hourly, app_usage_iface_hourly, and apps
         storage.clear_usage().expect("clear_usage");
         assert!(
             storage
-                .top_apps(0, 2_000 * SECONDS_PER_DAY * 1_000, 10)
+                .top_apps(0, 2_000 * SECONDS_PER_DAY * 1_000, 10, None)
                 .expect("top_apps empty")
                 .is_empty()
         );
@@ -2550,7 +2841,10 @@ mod tests {
         let mut iface = HashMap::new();
         iface.insert((3_600, "eth0".to_string()), (1_000, 500));
         let mut app_buckets = HashMap::new();
-        app_buckets.insert((7_200, "/usr/bin/curl".to_string()), (2_000, 300));
+        app_buckets.insert(
+            (7_200, "/usr/bin/curl".to_string(), "eth0".to_string()),
+            (2_000, 300),
+        );
         let mut app_meta = HashMap::new();
         app_meta.insert(
             "/usr/bin/curl".to_string(),
@@ -2570,7 +2864,7 @@ mod tests {
         assert!(info.size_bytes > 0);
         assert_eq!(info.row_counts.usage_hourly, 1);
         assert_eq!(info.row_counts.apps, 1);
-        assert_eq!(info.row_counts.app_usage_hourly, 1);
+        assert_eq!(info.row_counts.app_usage_iface_hourly, 1);
         assert_eq!(info.row_counts.meta, 1);
         assert_eq!(info.oldest_bucket_ms, Some(3_600_000));
         assert_eq!(info.newest_bucket_ms, Some(7_200_000));
@@ -2887,11 +3181,108 @@ mod tests {
                 tx_bytes: 12_000,
             }
         );
+        // Host-wide queries sum across all interfaces including legacy '*'
         assert_eq!(
-            storage.app_total_usage("/usr/bin/curl").expect("app total"),
+            storage
+                .app_total_usage("/usr/bin/curl", None)
+                .expect("app total"),
             TotalUsage {
                 rx_bytes: 64_000,
                 tx_bytes: 8_000,
+            }
+        );
+        assert_eq!(
+            storage
+                .apps_range_total(0, 2_000_000_000_000, None)
+                .expect("apps range total host-wide"),
+            TotalUsage {
+                rx_bytes: 64_000,
+                tx_bytes: 8_000,
+            }
+        );
+        // Filtered queries exclude legacy '*' rows
+        assert_eq!(
+            storage
+                .app_total_usage("/usr/bin/curl", Some("wlan0"))
+                .expect("app total filtered excludes legacy"),
+            TotalUsage {
+                rx_bytes: 0,
+                tx_bytes: 0,
+            }
+        );
+        assert!(
+            storage
+                .top_apps(0, 2_000_000_000_000, 10, Some("wlan0"))
+                .expect("top_apps filtered excludes legacy")
+                .is_empty()
+        );
+        assert!(
+            storage
+                .export_usage_with_options(ExportFormat::Csv, ExportScope::Apps, Some("wlan0"))
+                .expect("filtered export excludes legacy")
+                .lines()
+                .count()
+                == 1
+        );
+
+        // Verify legacy rows migrated with interface = '*' and old table removed
+        {
+            let conn = storage.conn.lock().expect("lock");
+            let version: String = conn
+                .query_row(
+                    "SELECT value FROM meta WHERE key = 'schema_version'",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("schema_version");
+            assert_eq!(version, "3");
+            let old_exists: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'app_usage_hourly'",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("check old table dropped");
+            assert_eq!(old_exists, 0);
+            let iface: String = conn
+                .query_row(
+                    "SELECT interface FROM app_usage_iface_hourly WHERE app_id = '/usr/bin/curl'",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("legacy interface='*'");
+            assert_eq!(iface, "*");
+        }
+
+        // Subsequent new wlan0 deltas add alongside legacy '*' without overwriting it
+        let mut iface_map = HashMap::new();
+        iface_map.insert(
+            (
+                1_768_510_800,
+                "/usr/bin/curl".to_string(),
+                "wlan0".to_string(),
+            ),
+            (10_000, 2_000),
+        );
+        storage
+            .flush_all(&HashMap::new(), &iface_map, &HashMap::new())
+            .expect("flush new wlan0 row");
+        assert_eq!(
+            storage
+                .app_total_usage("/usr/bin/curl", None)
+                .expect("combined total"),
+            TotalUsage {
+                rx_bytes: 74_000,
+                tx_bytes: 10_000,
+            }
+        );
+        assert_eq!(
+            storage
+                .app_total_usage("/usr/bin/curl", Some("wlan0"))
+                .expect("wlan0 only total"),
+            TotalUsage {
+                rx_bytes: 10_000,
+                tx_bytes: 2_000,
             }
         );
 

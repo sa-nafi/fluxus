@@ -8,6 +8,8 @@ use tracing_subscriber::EnvFilter;
 pub mod app_identity;
 /// Tauri IPC commands exposed to the frontend.
 pub mod commands;
+/// Local IP address-to-interface mapping via `getifaddrs`.
+pub mod ifaddrs;
 /// Network interface counter collection and parsing.
 pub mod interfaces;
 /// Shared serializable data types for backend and frontend contracts.
@@ -164,6 +166,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::get_snapshot,
             commands::get_apps_snapshot,
+            commands::set_apps_scope,
             commands::get_app_icon,
             commands::refresh_desktop_index,
             commands::list_interfaces,

@@ -23,7 +23,7 @@ pub struct InterfaceSample {
 }
 
 /// Aggregated bandwidth rates and cumulative totals across non-loopback interfaces.
-#[derive(Debug, Clone, Serialize, PartialEq, TS)]
+#[derive(Debug, Clone, Default, Serialize, PartialEq, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(rename_all = "camelCase")]
 pub struct AggregateSample {
@@ -117,6 +117,8 @@ pub struct AppHourlyUsageRow {
     pub bucket_start: i64,
     /// Application identifier.
     pub app_id: String,
+    /// Network interface name (`"*"` for legacy v0.2.0 rows recorded prior to interface tracking).
+    pub interface: String,
     /// Application display name.
     pub name: String,
     /// Executable path when available.
@@ -401,9 +403,9 @@ pub struct DbTableCounts {
     /// Row count in `apps`.
     #[ts(type = "number")]
     pub apps: u64,
-    /// Row count in `app_usage_hourly`.
+    /// Row count in `app_usage_iface_hourly`.
     #[ts(type = "number")]
-    pub app_usage_hourly: u64,
+    pub app_usage_iface_hourly: u64,
     /// Row count in `meta`.
     #[ts(type = "number")]
     pub meta: u64,
@@ -566,6 +568,8 @@ pub struct AppsTick {
     /// Unix epoch timestamp in milliseconds when this tick was computed.
     #[ts(type = "number")]
     pub timestamp_ms: u64,
+    /// Active interface scope (`None` for host-wide aggregate across non-loopback interfaces).
+    pub interface: Option<String>,
     /// Per-app samples sorted by rate desc, session total desc, then name asc.
     pub apps: Vec<AppSample>,
     /// Residual bandwidth not explained by tracked TCP sockets.
@@ -579,6 +583,7 @@ impl AppsTick {
     pub fn zeroed() -> Self {
         Self {
             timestamp_ms: 0,
+            interface: None,
             apps: Vec::new(),
             other: OtherTraffic::default(),
             stats: CollectionStats::default(),

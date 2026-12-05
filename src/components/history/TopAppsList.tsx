@@ -8,12 +8,14 @@ import {
 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { AppIcon } from "@/components/AppIcon";
+import { InterfaceSelect } from "@/components/InterfaceSelect";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { formatBytes } from "@/lib/format";
 import type { AppHistoryRange } from "@/lib/history";
 import { TOP_APPS_PAGE_LIMIT, useHistoryStore } from "@/store/historyStore";
+import { ALL_INTERFACES_KEY } from "@/store/networkStore";
 
 const APP_RANGE_OPTIONS: { value: AppHistoryRange; label: string }[] = [
   { value: "today", label: "Today" },
@@ -57,6 +59,8 @@ function TopAppsSkeleton() {
 export function TopAppsList() {
   const {
     appRange,
+    appInterface,
+    appInterfaces,
     appSearch,
     showAllApps,
     appsLoading,
@@ -65,6 +69,7 @@ export function TopAppsList() {
     topApps,
     appsSummary,
     setAppRange,
+    setAppInterface,
     setAppSearch,
     setShowAllApps,
     refreshApps,
@@ -72,6 +77,8 @@ export function TopAppsList() {
   } = useHistoryStore(
     useShallow((state) => ({
       appRange: state.appRange,
+      appInterface: state.appInterface,
+      appInterfaces: state.appInterfaces,
       appSearch: state.appSearch,
       showAllApps: state.showAllApps,
       appsLoading: state.appsLoading,
@@ -80,6 +87,7 @@ export function TopAppsList() {
       topApps: state.topApps,
       appsSummary: state.appsSummary,
       setAppRange: state.setAppRange,
+      setAppInterface: state.setAppInterface,
       setAppSearch: state.setAppSearch,
       setShowAllApps: state.setShowAllApps,
       refreshApps: state.refreshApps,
@@ -133,21 +141,48 @@ export function TopAppsList() {
           ))}
         </div>
 
-        <div className="relative">
-          <Search
-            aria-hidden="true"
-            className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground"
+        <div className="flex flex-wrap items-center gap-2">
+          <InterfaceSelect
+            value={appInterface}
+            onValueChange={(iface) => void setAppInterface(iface)}
+            extraInterfaces={appInterfaces}
+            ariaLabel="Filter per-app history by interface"
+            className="h-8 w-44 bg-background"
           />
-          <input
-            type="search"
-            value={appSearch}
-            onChange={(e) => setAppSearch(e.target.value)}
-            placeholder="Search apps by name..."
-            aria-label="Search historical apps by name"
-            className="h-8 w-52 rounded-md border border-input bg-background pr-2.5 pl-8 text-xs placeholder:text-muted-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none sm:w-60"
-          />
+
+          <div className="relative">
+            <Search
+              aria-hidden="true"
+              className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground"
+            />
+            <input
+              type="search"
+              value={appSearch}
+              onChange={(e) => setAppSearch(e.target.value)}
+              placeholder="Search apps by name..."
+              aria-label="Search historical apps by name"
+              className="h-8 w-52 rounded-md border border-input bg-background pr-2.5 pl-8 text-xs placeholder:text-muted-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none sm:w-60"
+            />
+          </div>
         </div>
       </div>
+
+      {appInterface !== ALL_INTERFACES_KEY && (
+        <div
+          role="status"
+          className="flex items-center gap-2 rounded-md border border-border/70 bg-muted/20 px-3.5 py-2 text-xs text-muted-foreground"
+        >
+          <Info aria-hidden="true" className="size-3.5 shrink-0" />
+          <span>
+            Showing usage attributed to{" "}
+            <strong className="font-medium text-foreground">
+              {appInterface}
+            </strong>
+            . Legacy per-app usage recorded prior to interface tracking (
+            <code>*</code>) is excluded when filtering by interface.
+          </span>
+        </div>
+      )}
 
       {appsLoading && !appsHasLoaded ? (
         <TopAppsSkeleton />

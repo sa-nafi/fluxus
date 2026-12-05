@@ -273,7 +273,7 @@ export function DataManagementSection({
   const totalRows = dbInfo
     ? dbInfo.rowCounts.usageHourly +
       dbInfo.rowCounts.apps +
-      dbInfo.rowCounts.appUsageHourly
+      dbInfo.rowCounts.appUsageIfaceHourly
     : 0;
 
   return (

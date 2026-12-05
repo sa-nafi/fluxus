@@ -3,13 +3,14 @@ use std::sync::{Arc, Mutex, RwLock as StdRwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tauri::{AppHandle, Emitter};
-use tokio::sync::{RwLock, watch};
+use tokio::sync::{Notify, RwLock, watch};
 use tokio::time::MissedTickBehavior;
 
 use crate::app_identity::DesktopIndexStore;
+use crate::ifaddrs::{self, IfAddrMap};
 use crate::interfaces::{self, RateCalculator, RawReading};
 use crate::models::{AppsTick, NetworkTick, PerAppStatus, WarningEvent};
-use crate::per_app::{PerAppEngine, ProcAppResolver};
+use crate::per_app::{InterfaceRates, PerAppEngine, ProcAppResolver};
 use crate::sockdiag::{SockDiag, SockDiagError};
 use crate::storage::{self, StorageWriter};
 
@@ -27,6 +28,8 @@ pub const DEFAULT_INTERVAL_MS: u64 = 1_000;
 pub const MIN_INTERVAL_MS: u64 = 250;
 /// Maximum allowed sampling interval in milliseconds.
 pub const MAX_INTERVAL_MS: u64 = 10_000;
+/// Periodic refresh interval for local interface-address mapping (`getifaddrs`).
+const IFADDR_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 /// Number of missed intervals before treating elapsed gap as suspend/resume re-baseline.
 const MAX_GAP_MULTIPLIER: u32 = 5;
 const MAX_RETAINED_WARNINGS: usize = 50;
@@ -84,6 +87,8 @@ pub struct SamplerHandle {
     latest_tick: Arc<RwLock<Option<NetworkTick>>>,
     latest_apps_tick: Arc<RwLock<Option<AppsTick>>>,
     exclude_loopback: Arc<AtomicBool>,
+    apps_scope: Arc<StdRwLock<Option<String>>>,
+    scope_notify: Arc<Notify>,
     storage_writer: Option<Arc<StorageWriter>>,
     sampler_running: Arc<AtomicBool>,
     sock_diag_available: Arc<AtomicBool>,
@@ -101,18 +106,43 @@ impl SamplerHandle {
             .unwrap_or_else(NetworkTick::zeroed)
     }
 
-    /// Returns the latest computed [`AppsTick`], or a zeroed tick if none has been sampled yet.
+    /// Returns the latest computed [`AppsTick`], or a zeroed tick with current scope if none exists yet.
     pub async fn apps_snapshot(&self) -> AppsTick {
         self.latest_apps_tick
             .read()
             .await
             .clone()
-            .unwrap_or_else(AppsTick::zeroed)
+            .unwrap_or_else(|| {
+                let mut tick = AppsTick::zeroed();
+                tick.interface = self.apps_scope();
+                tick
+            })
     }
 
     /// Controls whether loopback-only TCP sockets are excluded from per-app tracking.
     pub fn set_exclude_loopback(&self, exclude: bool) {
         self.exclude_loopback.store(exclude, Ordering::Relaxed);
+    }
+
+    /// Sets the active per-app interface scope (`None` for all interfaces) and triggers immediate re-projection.
+    pub fn set_apps_scope(&self, scope: Option<String>) {
+        let normalized = scope.and_then(|s| {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        });
+        if let Ok(mut guard) = self.apps_scope.write() {
+            *guard = normalized;
+        }
+        self.scope_notify.notify_one();
+    }
+
+    /// Returns the active per-app interface scope (`None` for all interfaces).
+    pub fn apps_scope(&self) -> Option<String> {
+        self.apps_scope.read().ok().and_then(|guard| guard.clone())
     }
 
     /// Returns interface names from the most recent tick, if one has been sampled.
@@ -202,6 +232,8 @@ pub fn spawn(
     let latest_tick = Arc::new(RwLock::new(None));
     let latest_apps_tick = Arc::new(RwLock::new(None));
     let exclude_loopback = Arc::new(AtomicBool::new(initial_exclude_loopback));
+    let apps_scope = Arc::new(StdRwLock::new(None));
+    let scope_notify = Arc::new(Notify::new());
     let sampler_running = Arc::new(AtomicBool::new(true));
     let sock_diag_available = Arc::new(AtomicBool::new(false));
     let per_app_status = Arc::new(StdRwLock::new(PerAppStatus::Initializing));
@@ -235,6 +267,8 @@ pub fn spawn(
         latest_tick: Arc::clone(&latest_tick),
         latest_apps_tick: Arc::clone(&latest_apps_tick),
         exclude_loopback: Arc::clone(&exclude_loopback),
+        apps_scope: Arc::clone(&apps_scope),
+        scope_notify: Arc::clone(&scope_notify),
         sock_diag_available: Arc::clone(&sock_diag_available),
         per_app_status: Arc::clone(&per_app_status),
         storage_writer: storage_writer.clone(),
@@ -260,6 +294,8 @@ pub fn spawn(
         latest_tick,
         latest_apps_tick,
         exclude_loopback,
+        apps_scope,
+        scope_notify,
         storage_writer,
         sampler_running,
         sock_diag_available,
@@ -288,6 +324,8 @@ where
     let latest_tick = Arc::new(RwLock::new(None));
     let latest_apps_tick = Arc::new(RwLock::new(None));
     let exclude_loopback = Arc::new(AtomicBool::new(true));
+    let apps_scope = Arc::new(StdRwLock::new(None));
+    let scope_notify = Arc::new(Notify::new());
     let sampler_running = Arc::new(AtomicBool::new(true));
     let sock_diag_available = Arc::new(AtomicBool::new(false));
     let per_app_status = Arc::new(StdRwLock::new(PerAppStatus::Initializing));
@@ -310,6 +348,8 @@ where
             latest_tick,
             latest_apps_tick,
             exclude_loopback,
+            apps_scope,
+            scope_notify,
             storage_writer,
             sampler_running,
             sock_diag_available,
@@ -409,6 +449,8 @@ struct AppsLoopContext {
     latest_tick: Arc<RwLock<Option<NetworkTick>>>,
     latest_apps_tick: Arc<RwLock<Option<AppsTick>>>,
     exclude_loopback: Arc<AtomicBool>,
+    apps_scope: Arc<StdRwLock<Option<String>>>,
+    scope_notify: Arc<Notify>,
     sock_diag_available: Arc<AtomicBool>,
     per_app_status: Arc<StdRwLock<PerAppStatus>>,
     storage_writer: Option<Arc<StorageWriter>>,
@@ -419,6 +461,9 @@ struct PerAppCollector {
     sock_diag: SockDiag,
     resolver: ProcAppResolver,
     engine: PerAppEngine,
+    ifaddrs: IfAddrMap,
+    last_ifaddrs_refresh: Option<Instant>,
+    last_iface_names: Vec<String>,
 }
 
 fn set_per_app_state(
@@ -444,6 +489,8 @@ where
         latest_tick,
         latest_apps_tick,
         exclude_loopback,
+        apps_scope,
+        scope_notify,
         sock_diag_available,
         per_app_status,
         storage_writer,
@@ -489,6 +536,9 @@ where
         sock_diag,
         resolver: ProcAppResolver::with_desktop_index(desktop_index),
         engine: PerAppEngine::new(),
+        ifaddrs: IfAddrMap::default(),
+        last_ifaddrs_refresh: None,
+        last_iface_names: Vec::new(),
     }));
 
     let mut period = Duration::from_millis(*interval_rx.borrow_and_update());
@@ -513,14 +563,33 @@ where
                 ticker = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
                 ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
             }
+            _ = scope_notify.notified() => {
+                let scope = apps_scope.read().ok().and_then(|g| g.clone());
+                if let Some(state) = collector.as_mut()
+                    && let Some(tick) = state.engine.set_scope(scope)
+                {
+                    {
+                        let mut guard = latest_apps_tick.write().await;
+                        *guard = Some(tick.clone());
+                    }
+                    if let Err(err) = emit_fn(&tick) {
+                        tracing::warn!(error = %err, "failed to emit re-projected apps tick");
+                    }
+                }
+            }
             _ = ticker.tick() => {
-                let iface_total = latest_tick
-                    .read()
-                    .await
-                    .as_ref()
-                    .map(|t| t.total.clone())
-                    .unwrap_or_else(|| NetworkTick::zeroed().total);
+                let (iface_rates, iface_names) = {
+                    let guard = latest_tick.read().await;
+                    match guard.as_ref() {
+                        Some(t) => (
+                            InterfaceRates::from(t),
+                            t.interfaces.iter().map(|i| i.name.clone()).collect::<Vec<_>>(),
+                        ),
+                        None => (InterfaceRates::default(), Vec::new()),
+                    }
+                };
                 let exclude_lo = exclude_loopback.load(Ordering::Relaxed);
+                let scope = apps_scope.read().ok().and_then(|g| g.clone());
 
                 let Some(mut state) = collector.take() else {
                     break;
@@ -528,19 +597,40 @@ where
 
                 let blocking_res = tokio::task::spawn_blocking(move || {
                     let started = Instant::now();
+                    let need_ifaddrs_refresh = state
+                        .last_ifaddrs_refresh
+                        .is_none_or(|t| t.elapsed() >= IFADDR_REFRESH_INTERVAL)
+                        || state.last_iface_names != iface_names;
+                    if need_ifaddrs_refresh {
+                        match ifaddrs::read_ifaddrs() {
+                            Ok(map) => {
+                                state.ifaddrs = map;
+                                state.last_ifaddrs_refresh = Some(Instant::now());
+                                state.last_iface_names = iface_names;
+                            }
+                            Err(err) => {
+                                tracing::warn!(error = %err, "failed to refresh interface address map");
+                            }
+                        }
+                    }
+
                     state.engine.set_exclude_loopback(exclude_lo);
+                    let _ = state.engine.set_scope(scope);
                     let max_gap = Some(period.saturating_mul(MAX_GAP_MULTIPLIER));
                     let res = match state.sock_diag.dump_tcp() {
                         Ok(sockets) => {
-                            let (mut tick, deltas) = state.engine.update_with_max_gap(
+                            let (mut tick, deltas) = state.engine.update_with_ifaddrs(
                                 sockets,
                                 &mut state.resolver,
-                                iface_total,
+                                &state.ifaddrs,
+                                &iface_rates,
                                 Instant::now(),
                                 max_gap,
                             );
-                            tick.stats.collection_ms =
+                            let elapsed_ms =
                                 u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                            tick.stats.collection_ms = elapsed_ms;
+                            state.engine.set_last_collection_ms(elapsed_ms);
                             Ok((tick, deltas))
                         }
                         Err(err) => Err(err),

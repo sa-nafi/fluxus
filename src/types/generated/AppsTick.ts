@@ -12,6 +12,10 @@ export type AppsTick = {
  */
 timestampMs: number, 
 /**
+ * Active interface scope (`None` for host-wide aggregate across non-loopback interfaces).
+ */
+interface: string | null, 
+/**
  * Per-app samples sorted by rate desc, session total desc, then name asc.
  */
 apps: Array<AppSample>, 

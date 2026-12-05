@@ -38,6 +38,11 @@ export function getAppsSnapshot(): Promise<AppsTick> {
   return invoke<AppsTick>("get_apps_snapshot");
 }
 
+/** Sets the active per-app interface scope (`null` = all non-loopback interfaces). */
+export function setAppsScope(iface: string | null): Promise<void> {
+  return invoke<void>("set_apps_scope", { interface: iface });
+}
+
 /**
  * Deprecated: use `updateSettings({ excludeLoopback })` instead.
  * @deprecated
@@ -158,8 +163,14 @@ export function getTotalUsage(): Promise<TotalUsage> {
 }
 
 /** Returns all-time persisted receive and transmit byte totals for a single app. */
-export function getAppTotalUsage(appId: string): Promise<TotalUsage> {
-  return invoke<TotalUsage>("get_app_total_usage", { appId });
+export function getAppTotalUsage(
+  appId: string,
+  iface: string | null = null,
+): Promise<TotalUsage> {
+  return invoke<TotalUsage>("get_app_total_usage", {
+    appId,
+    interface: iface,
+  });
 }
 
 /** Returns persisted usage grouped by local calendar day (`YYYY-MM-DD`). */
@@ -201,16 +212,27 @@ export function getTopApps(
   fromMs: number,
   toMs: number,
   limit: number,
+  iface: string | null = null,
 ): Promise<AppUsage[]> {
-  return invoke<AppUsage[]>("get_top_apps", { fromMs, toMs, limit });
+  return invoke<AppUsage[]>("get_top_apps", {
+    fromMs,
+    toMs,
+    limit,
+    interface: iface,
+  });
 }
 
 /** Returns total persisted per-app bytes across all apps within `[fromMs, toMs]`. */
 export function getAppsRangeTotal(
   fromMs: number,
   toMs: number,
+  iface: string | null = null,
 ): Promise<TotalUsage> {
-  return invoke<TotalUsage>("get_apps_range_total", { fromMs, toMs });
+  return invoke<TotalUsage>("get_apps_range_total", {
+    fromMs,
+    toMs,
+    interface: iface,
+  });
 }
 
 /** Returns persisted usage for `appId` grouped by local calendar day (`YYYY-MM-DD`). */
@@ -219,12 +241,14 @@ export function getAppUsageByDay(
   fromMs: number,
   toMs: number,
   tzOffsetMinutes: number,
+  iface: string | null = null,
 ): Promise<DayUsage[]> {
   return invoke<DayUsage[]>("get_app_usage_by_day", {
     appId,
     fromMs,
     toMs,
     tzOffsetMinutes,
+    interface: iface,
   });
 }
 
@@ -232,8 +256,9 @@ export function getAppUsageByDay(
 export function exportUsage(
   format: ExportFormat,
   scope: ExportScope = "interfaces",
+  iface: string | null = null,
 ): Promise<string> {
-  return invoke<string>("export_usage", { format, scope });
+  return invoke<string>("export_usage", { format, scope, interface: iface });
 }
 
 /** Opens the native OS save dialog for exporting usage data. */
@@ -287,6 +312,12 @@ export function writeExportFile(
   path: string,
   format: ExportFormat,
   scope: ExportScope = "interfaces",
+  iface: string | null = null,
 ): Promise<void> {
-  return invoke<void>("write_export_file", { path, format, scope });
+  return invoke<void>("write_export_file", {
+    path,
+    format,
+    scope,
+    interface: iface,
+  });
 }

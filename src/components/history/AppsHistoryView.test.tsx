@@ -37,6 +37,7 @@ const mockGetAppsRangeTotal = vi.fn();
 const mockGetAppUsageByDay = vi.fn();
 const mockGetAppTotalUsage = vi.fn();
 const mockGetAppIcon = vi.fn().mockResolvedValue(null);
+const mockListInterfaces = vi.fn().mockResolvedValue(["eth0", "wlan0"]);
 const mockSaveExportDialog = vi.fn();
 const mockWriteExportFile = vi.fn();
 
@@ -50,6 +51,7 @@ vi.mock("@/lib/tauri", () => ({
   getAppUsageByDay: (...args: unknown[]) => mockGetAppUsageByDay(...args),
   getAppTotalUsage: (...args: unknown[]) => mockGetAppTotalUsage(...args),
   getAppIcon: (appId: string) => mockGetAppIcon(appId),
+  listInterfaces: () => mockListInterfaces(),
   saveExportDialog: (...args: unknown[]) => mockSaveExportDialog(...args),
   writeExportFile: (...args: unknown[]) => mockWriteExportFile(...args),
 }));
@@ -214,9 +216,81 @@ describe("Per-app history (Apps sub-tab)", () => {
       expect(mockGetAppUsageByDay).toHaveBeenCalledTimes(1);
       expect(mockGetAppTotalUsage).toHaveBeenCalledWith(
         "/usr/lib/firefox/firefox",
+        null,
       );
       expect(screen.getByText("All-time total")).toBeInTheDocument();
       expect(screen.getByText("24.00 KiB")).toBeInTheDocument();
+    });
+  });
+
+  it("filters per-app history by interface and displays legacy row exclusion notice", async () => {
+    mockGetTopApps.mockResolvedValue([
+      {
+        appId: "/usr/bin/curl",
+        name: "Curl",
+        exePath: "/usr/bin/curl",
+        rxBytes: 4_096,
+        txBytes: 1_024,
+        firstSeen: 1_768_500_000,
+        lastSeen: 1_768_510_000,
+      },
+    ]);
+    mockGetAppsRangeTotal.mockResolvedValue({
+      rxBytes: 4_096,
+      txBytes: 1_024,
+    });
+    mockGetUsageByInterface.mockResolvedValue([
+      { interface: "eth0", rxBytes: 8_192, txBytes: 2_048 },
+      { interface: "wlan0", rxBytes: 2_048, txBytes: 512 },
+    ]);
+
+    useHistoryStore.getState().setActiveSubTab("apps");
+    render(<HistoryView isActive />);
+
+    await waitFor(() => {
+      expect(screen.getByText("Curl")).toBeInTheDocument();
+    });
+
+    const ifaceSelect = screen.getByRole("combobox", {
+      name: "Filter per-app history by interface",
+    });
+    fireEvent.click(ifaceSelect);
+    fireEvent.click(await screen.findByRole("option", { name: "wlan0" }));
+
+    await waitFor(() => {
+      expect(mockGetTopApps).toHaveBeenLastCalledWith(
+        expect.any(Number),
+        expect.any(Number),
+        15,
+        "wlan0",
+      );
+      expect(mockGetAppsRangeTotal).toHaveBeenLastCalledWith(
+        expect.any(Number),
+        expect.any(Number),
+        "wlan0",
+      );
+    });
+
+    expect(screen.getByRole("status")).toHaveTextContent(
+      /Legacy per-app usage recorded prior to interface tracking \(\*\) is excluded/i,
+    );
+
+    mockGetAppUsageByDay.mockResolvedValueOnce([]);
+    mockGetAppTotalUsage.mockResolvedValueOnce({ rxBytes: 512, txBytes: 128 });
+    fireEvent.click(screen.getByRole("button", { name: /Curl/i }));
+
+    await waitFor(() => {
+      expect(mockGetAppUsageByDay).toHaveBeenLastCalledWith(
+        "/usr/bin/curl",
+        expect.any(Number),
+        expect.any(Number),
+        expect.any(Number),
+        "wlan0",
+      );
+      expect(mockGetAppTotalUsage).toHaveBeenLastCalledWith(
+        "/usr/bin/curl",
+        "wlan0",
+      );
     });
   });
 
@@ -243,6 +317,7 @@ describe("Per-app history (Apps sub-tab)", () => {
         "/tmp/fluxus-apps.csv",
         "csv",
         "apps",
+        null,
       );
     });
   });

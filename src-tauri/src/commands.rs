@@ -48,6 +48,17 @@ pub async fn get_apps_snapshot(state: State<'_, SamplerHandle>) -> Result<AppsTi
     Ok(state.apps_snapshot().await)
 }
 
+/// Sets the active per-app interface scope (`None` = all non-loopback interfaces)
+/// in managed state and triggers an immediate re-projected `"network://apps"` tick.
+#[tauri::command]
+pub fn set_apps_scope(
+    interface: Option<String>,
+    sampler: State<'_, SamplerHandle>,
+) -> Result<(), String> {
+    sampler.set_apps_scope(interface);
+    Ok(())
+}
+
 /// Deprecated: use `update_settings({ excludeLoopback })` instead.
 #[deprecated(note = "Use update_settings({ excludeLoopback }) instead")]
 #[tauri::command]
@@ -347,72 +358,91 @@ pub async fn get_usage_by_interface(
     .await
 }
 
-/// Returns top applications by combined persisted bytes within `[from_ms, to_ms]`.
+/// Returns top applications by combined persisted bytes within `[from_ms, to_ms]`,
+/// optionally scoped to a single `interface` (excluding legacy `"*"` rows when filtered).
 #[tauri::command]
 pub async fn get_top_apps(
     from_ms: i64,
     to_ms: i64,
     limit: u32,
+    interface: Option<String>,
     sampler: State<'_, SamplerHandle>,
     storage: State<'_, StorageState>,
 ) -> Result<Vec<AppUsage>, String> {
     run_storage_query(sampler, storage, move |db| {
-        db.top_apps(from_ms, to_ms, limit)
+        db.top_apps(from_ms, to_ms, limit, interface.as_deref())
     })
     .await
 }
 
-/// Returns total persisted per-app bytes across all applications within `[from_ms, to_ms]`.
+/// Returns total persisted per-app bytes across all applications within `[from_ms, to_ms]`,
+/// optionally scoped to `interface` (excluding legacy `"*"` rows when filtered).
 #[tauri::command]
 pub async fn get_apps_range_total(
     from_ms: i64,
     to_ms: i64,
+    interface: Option<String>,
     sampler: State<'_, SamplerHandle>,
     storage: State<'_, StorageState>,
 ) -> Result<TotalUsage, String> {
     run_storage_query(sampler, storage, move |db| {
-        db.apps_range_total(from_ms, to_ms)
+        db.apps_range_total(from_ms, to_ms, interface.as_deref())
     })
     .await
 }
 
-/// Returns persisted usage for `app_id` grouped by local calendar day (`YYYY-MM-DD`).
+/// Returns persisted usage for `app_id` grouped by local calendar day (`YYYY-MM-DD`),
+/// optionally scoped to `interface` (excluding legacy `"*"` rows when filtered).
 #[tauri::command]
 pub async fn get_app_usage_by_day(
     app_id: String,
     from_ms: i64,
     to_ms: i64,
     tz_offset_minutes: i32,
+    interface: Option<String>,
     sampler: State<'_, SamplerHandle>,
     storage: State<'_, StorageState>,
 ) -> Result<Vec<DayUsage>, String> {
     run_storage_query(sampler, storage, move |db| {
-        db.app_usage_by_day(&app_id, from_ms, to_ms, tz_offset_minutes)
+        db.app_usage_by_day(
+            &app_id,
+            from_ms,
+            to_ms,
+            tz_offset_minutes,
+            interface.as_deref(),
+        )
     })
     .await
 }
 
-/// Returns all-time persisted receive and transmit byte totals for `app_id`.
+/// Returns all-time persisted receive and transmit byte totals for `app_id`,
+/// optionally scoped to `interface` (excluding legacy `"*"` rows when filtered).
 #[tauri::command]
 pub async fn get_app_total_usage(
     app_id: String,
+    interface: Option<String>,
     sampler: State<'_, SamplerHandle>,
     storage: State<'_, StorageState>,
 ) -> Result<TotalUsage, String> {
-    run_storage_query(sampler, storage, move |db| db.app_total_usage(&app_id)).await
+    run_storage_query(sampler, storage, move |db| {
+        db.app_total_usage(&app_id, interface.as_deref())
+    })
+    .await
 }
 
-/// Exports persisted hourly usage records in CSV or JSON format for `scope` (defaults to `"interfaces"`).
+/// Exports persisted hourly usage records in CSV or JSON format for `scope` (defaults to `"interfaces"`)
+/// and optional `interface` filter.
 #[tauri::command]
 pub async fn export_usage(
     format: ExportFormat,
     scope: Option<ExportScope>,
+    interface: Option<String>,
     sampler: State<'_, SamplerHandle>,
     storage: State<'_, StorageState>,
 ) -> Result<String, String> {
     let scope = scope.unwrap_or_default();
     run_storage_query(sampler, storage, move |db| {
-        db.export_usage_with_scope(format, scope)
+        db.export_usage_with_options(format, scope, interface.as_deref())
     })
     .await
 }
@@ -423,12 +453,13 @@ pub async fn write_export_file(
     path: String,
     format: ExportFormat,
     scope: Option<ExportScope>,
+    interface: Option<String>,
     sampler: State<'_, SamplerHandle>,
     storage: State<'_, StorageState>,
 ) -> Result<(), String> {
     let scope = scope.unwrap_or_default();
     let contents = run_storage_query(sampler, storage, move |db| {
-        db.export_usage_with_scope(format, scope)
+        db.export_usage_with_options(format, scope, interface.as_deref())
     })
     .await?;
     tokio::task::spawn_blocking(move || std::fs::write(&path, contents))

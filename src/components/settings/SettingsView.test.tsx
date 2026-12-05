@@ -37,12 +37,12 @@ const SAMPLE_DB_INFO = {
   rowCounts: {
     usageHourly: 42,
     apps: 7,
-    appUsageHourly: 19,
+    appUsageIfaceHourly: 19,
     meta: 1,
   },
   oldestBucketMs: 1_768_500_000_000,
   newestBucketMs: 1_768_590_000_000,
-  schemaVersion: 2,
+  schemaVersion: 3,
 };
 
 const SAMPLE_DIAGNOSTICS = {

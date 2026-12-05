@@ -83,14 +83,14 @@ Fluxus is strictly local and never performs network requests or telemetry. All s
 - **Persisted in SQLite (`fluxus.db`):**
   - `usage_hourly(bucket_start, interface, rx_bytes, tx_bytes)` — UTC hour-aligned interface byte totals
   - `apps(app_id, display_name, exe_path, first_seen, last_seen)` — resolved executable/script identifier and display name
-  - `app_usage_hourly(bucket_start, app_id, rx_bytes, tx_bytes)` — UTC hour-aligned per-app byte totals
-  - `meta(key, value)` — schema version (`2`)
+  - `app_usage_iface_hourly(bucket_start, app_id, interface, rx_bytes, tx_bytes)` — UTC hour-aligned per-app, per-interface byte totals (`'*'` denotes legacy pre-v3.2 rows)
+  - `meta(key, value)` — schema version (`3`)
 - **Persisted in `settings.json`:** `version`, `sampleIntervalMs`, `theme`, `excludeLoopback`, `retentionDays`, `timezone`, `closeToTray`, `startMinimized`, `autostart`, `notificationsEnabled`, and `dismissedBanners`.
 - **Never stored or emitted:** packet payloads, URLs, DNS names, hostnames, remote IP addresses, port tuples, or socket/connection history (only an in-memory live `connectionCount` and active OS PIDs are emitted for the live UI).
 
 ## Data Storage & Settings
 
-- **Usage database (`fluxus.db`):** lives in Tauri's Linux `app_data_dir` (default `~/.local/share/com.fluxus.app/`, or `$XDG_DATA_HOME/com.fluxus.app/`) — SQLite WAL mode with schema v2 (`usage_hourly`, `apps`, `app_usage_hourly`, `meta`), online backup, validated staged restore, retention pruning, and `VACUUM` tools in the **Settings → Data** section.
+- **Usage database (`fluxus.db`):** lives in Tauri's Linux `app_data_dir` (default `~/.local/share/com.fluxus.app/`, or `$XDG_DATA_HOME/com.fluxus.app/`) — SQLite WAL mode with schema v3 (`usage_hourly`, `apps`, `app_usage_iface_hourly`, `meta`), online backup, validated staged restore, retention pruning, and `VACUUM` tools in the **Settings → Data** section.
 - **Preferences (`settings.json`):** lives in Tauri's Linux `app_config_dir` (default `~/.config/com.fluxus.app/`, or `$XDG_CONFIG_HOME/com.fluxus.app/`), written atomically with per-field validation/defaults and automatic one-time migration from earlier `app_data_dir/settings.json` installs. Corrupt files are quarantined to `settings.json.bad` and replaced with defaults via a non-fatal warning.
 
 If the database fails to open (for example, corrupt file or read-only disk), Fluxus falls back to live-only mode and surfaces a non-fatal warning toast instead of failing to start. If `NETLINK_SOCK_DIAG` is unsupported by the kernel, Fluxus surfaces one warning and keeps interface-level Live & History monitoring working.
@@ -100,7 +100,7 @@ If the database fails to open (for example, corrupt file or read-only disk), Flu
 - **TCP only for per-app stats:** `NETLINK_SOCK_DIAG` reports acknowledged TCP payload bytes (`tcpi_bytes_acked` / `tcpi_bytes_received`). UDP/QUIC traffic (HTTP/3, DNS, gaming, VoIP), L2/L3/L4 protocol headers, and TCP retransmissions are included in interface totals and roll into **Other / unattributed**.
 - **Unprivileged `/proc` visibility:** Without root privileges, Fluxus cannot read `/proc/<pid>/fd` for processes owned by other users (such as system daemons); those sockets are grouped by UID (`root (system)`, `system services`, or username).
 - **Short-lived sockets:** Connections that open and close completely between 1-second polls disappear before the next dump and cannot be attributed to an app.
-- **Host-wide per-app scope:** Per-app stats aggregate non-loopback traffic across all active interfaces rather than filtering by the Live tab's selected interface.
+- **Approximate per-interface app attribution:** Per-app interface filtering matches each socket's local IP address (`getifaddrs`) to an interface. VPN/tunnel sockets match the tunnel interface (not the physical NIC), and policy-routed or ambiguous/unmatched local addresses (recorded as `"unknown"`) may diverge from physical egress routing; see [docs/per-app-design.md](docs/per-app-design.md) for details.
 - **Sandboxed/Snap icon paths:** Icon lookup enforces canonical containment inside freedesktop icon-theme and pixmap directories; `.desktop` files pointing to icons outside those roots (e.g., `/snap/.../*.png`) safely fall back to the generic UI icon.
 
 ## Project Structure
@@ -120,12 +120,13 @@ fluxus/
 │   │   ├── lib.rs            # Tauri builder, setup, lifecycle exit flush
 │   │   ├── models.rs         # Shared camelCase wire-contract structs
 │   │   ├── interfaces.rs     # /proc/net/dev + sysfs reader & RateCalculator
+│   │   ├── ifaddrs.rs        # Local IP-to-interface mapping (getifaddrs)
 │   │   ├── sockdiag.rs       # NETLINK_SOCK_DIAG IPv4/IPv6 TCP collector
 │   │   ├── procmap.rs        # Socket inode -> (pid, start_time) attribution cache
 │   │   ├── app_identity.rs   # .desktop index, friendly names & secure icon lookup
 │   │   ├── per_app.rs        # Pure zero-I/O socket-cookie delta & rate engine
 │   │   ├── sampler.rs        # Dual Tokio sampler loops & warning emitter
-│   │   ├── storage.rs        # SQLite v2 WAL persistence & batched writer thread
+│   │   ├── storage.rs        # SQLite v3 WAL persistence & batched writer thread
 │   │   ├── settings.rs       # settings.json persistence
 │   │   └── commands.rs       # Tauri IPC commands
 │   ├── tests/                # Sampler & per-app integration + scaling benchmarks

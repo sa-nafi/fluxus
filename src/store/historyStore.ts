@@ -24,6 +24,7 @@ import {
   getUsageByInterface,
   getUsageByMonth,
 } from "@/lib/tauri";
+import { ALL_INTERFACES_KEY } from "@/store/networkStore";
 import type { AppUsage } from "@/types/generated/AppUsage";
 import type { InterfaceUsage } from "@/types/generated/InterfaceUsage";
 import type { TotalUsage } from "@/types/generated/TotalUsage";
@@ -57,6 +58,7 @@ export interface HistoryState {
   chartBuckets: UsageChartPoint[];
   interfaceBreakdown: InterfaceUsage[];
   appRange: AppHistoryRange;
+  appInterface: string;
   appSearch: string;
   showAllApps: boolean;
   appsLoading: boolean;
@@ -65,6 +67,7 @@ export interface HistoryState {
   appsRequestId: number;
   topApps: AppUsage[];
   appsSummary: AppHistorySummary;
+  appInterfaces: string[];
   selectedApp: AppUsage | null;
   appDetailLoading: boolean;
   appDetailError: string | null;
@@ -75,6 +78,7 @@ export interface HistoryState {
   setRange: (range: HistoryRange) => Promise<void>;
   refresh: (options?: { background?: boolean }) => Promise<void>;
   setAppRange: (range: AppHistoryRange) => Promise<void>;
+  setAppInterface: (iface: string) => Promise<void>;
   setAppSearch: (search: string) => void;
   setShowAllApps: (showAll: boolean) => Promise<void>;
   refreshApps: (options?: { background?: boolean }) => Promise<void>;
@@ -94,6 +98,7 @@ const INITIAL_STATE = {
   chartBuckets: [] as UsageChartPoint[],
   interfaceBreakdown: [] as InterfaceUsage[],
   appRange: "7d" as AppHistoryRange,
+  appInterface: ALL_INTERFACES_KEY,
   appSearch: "",
   showAllApps: false,
   appsLoading: false,
@@ -102,6 +107,7 @@ const INITIAL_STATE = {
   appsRequestId: 0,
   topApps: [] as AppUsage[],
   appsSummary: ZERO_SUMMARY,
+  appInterfaces: [] as string[],
   selectedApp: null as AppUsage | null,
   appDetailLoading: false,
   appDetailError: null as string | null,
@@ -122,6 +128,15 @@ export const useHistoryStore = create<HistoryState>()((set, get) => ({
 
   setAppRange: async (appRange) => {
     set({ appRange });
+    await get().refreshApps();
+    const { selectedApp } = get();
+    if (selectedApp) {
+      await get().selectApp(selectedApp);
+    }
+  },
+
+  setAppInterface: async (appInterface) => {
+    set({ appInterface: appInterface || ALL_INTERFACES_KEY });
     await get().refreshApps();
     const { selectedApp } = get();
     if (selectedApp) {
@@ -221,7 +236,7 @@ export const useHistoryStore = create<HistoryState>()((set, get) => ({
   },
 
   refreshApps: async (options) => {
-    const { appRange, showAllApps, appsHasLoaded } = get();
+    const { appRange, appInterface, showAllApps, appsHasLoaded } = get();
     const requestId = get().appsRequestId + 1;
     const background = Boolean(options?.background);
     set({
@@ -232,11 +247,13 @@ export const useHistoryStore = create<HistoryState>()((set, get) => ({
 
     const query = buildAppRangeQuery(appRange, new Date());
     const limit = showAllApps ? TOP_APPS_ALL_LIMIT : TOP_APPS_PAGE_LIMIT;
+    const ifaceFilter =
+      appInterface === ALL_INTERFACES_KEY ? null : appInterface;
 
     try {
       const [topApps, attributedTotal, interfaces] = await Promise.all([
-        getTopApps(query.fromMs, query.toMs, limit),
-        getAppsRangeTotal(query.fromMs, query.toMs),
+        getTopApps(query.fromMs, query.toMs, limit, ifaceFilter),
+        getAppsRangeTotal(query.fromMs, query.toMs, ifaceFilter),
         getUsageByInterface(query.fromMs, query.toMs),
       ]);
 
@@ -245,9 +262,18 @@ export const useHistoryStore = create<HistoryState>()((set, get) => ({
         return;
       }
 
+      const scopedInterfaces =
+        ifaceFilter === null
+          ? interfaces
+          : interfaces.filter((i) => i.interface === ifaceFilter);
+
       set({
         topApps,
-        appsSummary: computeAppHistorySummary(attributedTotal, interfaces),
+        appsSummary: computeAppHistorySummary(
+          attributedTotal,
+          scopedInterfaces,
+        ),
+        appInterfaces: interfaces.map((i) => i.interface),
         appsHasLoaded: true,
         appsLoading: false,
         appsError: null,
@@ -290,6 +316,8 @@ export const useHistoryStore = create<HistoryState>()((set, get) => ({
     });
 
     const query = buildAppRangeQuery(get().appRange, new Date());
+    const ifaceFilter =
+      get().appInterface === ALL_INTERFACES_KEY ? null : get().appInterface;
 
     try {
       const [dayRows, allTime] = await Promise.all([
@@ -298,8 +326,9 @@ export const useHistoryStore = create<HistoryState>()((set, get) => ({
           query.fromMs,
           query.toMs,
           query.tzOffsetMinutes,
+          ifaceFilter,
         ),
-        getAppTotalUsage(app.appId),
+        getAppTotalUsage(app.appId, ifaceFilter),
       ]);
 
       if (get().appDetailRequestId !== requestId) {
